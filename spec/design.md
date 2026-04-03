@@ -231,18 +231,6 @@ Once fully available, it is realized, that is, turned into a file.
 When a file is needed, it *might* be fully downloaded and turned into
 a file, but only for a time (how long?)
 
-## Milestones
-
-1. Move files from one peer to the other, described and implemented in
-   [Sync Algorithm](movedirs.md) (current as of 2025-05-29)
-
-2. A read-only filesystem. Track remove file list locally, download when necessary. Detailed in [The Unreal](unreal.md)
-
-3. The real: an overlay of a real filesystem and the read only filesystem created in step 2. Changes are stored
-   in the real filesystem. Detailed in [The Real](real.md)
-
-4. …
-
 ## Components and layers {#layers}
 
 ```

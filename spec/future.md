@@ -3,10 +3,6 @@
 Each section describes a planned change. Sections should be tagged,
 for easy reference, and end with a detailled and numbered task list.
 
-## upgrade to redb 3 {#redb3}
-
-Upgrade redb to version 3.
-
 ## ignore mark replaces exclude {#ignore}
 
 Introduce the mark "ignore". Ignored files:
@@ -31,21 +27,6 @@ Currently connection attempts appear as, for example:
 ```
 ...DEBUG realize_network::network] 199.45.155.104:49506: connection rejected: received corrupt message of type InvalidContentType
 ```
-
-## Re-design churten {#nochurten}
-
-With the latest changes, churten doesn't make much sense anymore; it's
-just download. Also, important information is missing such as:
-
-- initial hashing, which could take a while
-- download/verify/evict
-- realize/unrealize
-- connect/disconnect
-- local changes caused by remote notifications (out-of-date, deletion)
-
-There might be a need for an "audit" concept to log some of these.
-
-Possibly use or integrate with tracing.
 
 ## Trim history {#trimhistory}
 
