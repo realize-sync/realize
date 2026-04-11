@@ -61,9 +61,7 @@ impl TransferDisplay {
                 self.tracker.init(jobs);
             }
             TransferUpdates::Notify(n) => {
-                eprintln!("==== Notify {n:?}");
                 if !self.tracker.update(&n) {
-                    eprintln!("==== OUT OF ORDER");
                     return;
                 }
 
@@ -183,15 +181,12 @@ impl TransferDisplay {
                     if let Some(bar) = self.job_bars.get_mut(&n.global_job_id()) {
                         update_bar_for_job(bar, job);
                     }
-                    eprintln!("==== STOP {progress:?}");
                     if progress.is_final() {
                         if let Some(mut bar) = self.job_bars.remove(&n.global_job_id()) {
-                            eprintln!("==== REMOVE {progress:?}");
                             update_bar_for_job(&mut bar, job);
                             self.finish_bar(bar, job);
                             self.tracker.remove_finished();
                             update_overall_bar(&self.overall_bar, self.tracker.len());
-                            eprintln!("==== REMOVED {progress:?}");
                         }
                     }
                 }
