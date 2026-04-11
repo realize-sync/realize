@@ -19,12 +19,12 @@ pub(crate) async fn execute_arena_create(
     // TODO: display errors and warnings
     match result.get()?.get_res()?.which()? {
         result_capnp::result::Which::Ok(_) => {
-            output.print_success("OK", "Arena {name} created locally");
+            output.print_success("OK", format!("Arena {name} created locally"));
 
             Ok(0)
         }
         result_capnp::result::Which::Err(_) => {
-            output.print_error("Failed to create arena {name}");
+            output.print_error(format!("Failed to create arena {name}"));
 
             Ok(1)
         }
@@ -63,27 +63,30 @@ pub(crate) async fn execute_arena_remove(
             {
                 if delete_files {
                     std::fs::remove_dir_all(&dir)?;
-                    output.print_success("OK", "Arena {name} removed and deleted from: {dir:?}");
+                    output.print_success(
+                        "OK",
+                        format!("Arena {name} removed and deleted from: {dir:?}"),
+                    );
                 } else if !keep_database {
                     std::fs::remove_dir_all(workdir)?;
                     output.print_success(
                         "OK",
-                        "Arena {name} removed and database deleted.\n  Files available in {dir:?}",
+                        format!("Arena {name} removed and database deleted.\n  Files available in {dir:?}"),
                     );
                 } else {
                     output.print_success(
                         "OK",
-                        "Arena {name} removed.\n  Files available in {dir:?}\n  Database available in {workdir:?}",
+                        format!("Arena {name} removed.\n  Files available in {dir:?}\n  Database available in {workdir:?}"),
                     );
                 }
             } else {
-                output.print_warning("WARN", "Arena {name} did not exist");
+                output.print_warning("WARN", format!("Arena {name} did not exist"));
             }
 
             Ok(0)
         }
         result_capnp::result::Which::Err(_) => {
-            output.print_error("Failed to delete arena {name}");
+            output.print_error(format!("Failed to delete arena {name}"));
 
             Ok(1)
         }
