@@ -1297,18 +1297,21 @@ mod tests {
                 fixture.storage(a)?.set_arena_mark(arena, Mark::Own).await?;
                 fixture.storage(b)?.set_arena_mark(arena, Mark::Own).await?;
 
-                // Create identical files in both peers
+                // Create identical files in both peers. Write to peer B first and
+                // wait for it to propagate to peer A's cache so that peer B is
+                // guaranteed to have indexed its copy before we issue the rsync
+                // request to peer B.
                 let content = "Identical content for both peers";
                 let a_dir = fixture.arena_root(a);
                 let b_dir = fixture.arena_root(b);
 
-                fs::write(&a_dir.join("identical.txt"), content.as_bytes()).await?;
                 fs::write(&b_dir.join("identical.txt"), content.as_bytes()).await?;
 
-                // Wait for the file to be available in peer A's cache
                 fixture
                     .wait_for_file_in_cache(a, "identical.txt", &hash::digest(content.as_bytes()))
                     .await?;
+
+                fs::write(&a_dir.join("identical.txt"), content.as_bytes()).await?;
 
                 let arena = HouseholdFixture::test_arena();
                 let path = realize_types::Path::parse("identical.txt")?;
