@@ -1,11 +1,13 @@
 use super::blob::BlobExt;
 use super::cache::CacheReadOperations;
-use super::db::{ArenaDatabase, ArenaReadTransaction};
+use super::db::ArenaDatabase;
 use super::dirty::DirtyReadOperations;
 use super::mark::MarkExt;
 use super::tree::{TreeExt, TreeLoc};
 use super::types::{CacheStatus, Job, LruQueueId, StorageJob};
+use crate::arena::blob::BlobReadOperations;
 use crate::arena::dirty::DirtyExt;
+use crate::arena::mark::MarkReadOperations;
 use crate::arena::tree::TreeReadOperations;
 use crate::arena::types::RetryJob;
 use crate::types::{JobId, PathId};
@@ -308,7 +310,12 @@ impl Engine {
         let dirty = txn.read_dirty()?;
         let mut seen = None;
         while let Some((pathid, counter)) = dirty.next_dirty(start_counter)? {
-            if let Some(job) = self.build_job(&txn, &txn.read_tree()?, pathid)? {
+            let tree = txn.read_tree()?;
+            let cache = txn.read_cache()?;
+            let blobs = txn.read_blobs()?;
+            let marks = txn.read_marks()?;
+
+            if let Some(job) = build_job(&tree, &cache, &blobs, &marks, pathid)? {
                 return Ok((Some((JobId(counter), job)), Some(counter)));
             }
             seen = Some(counter);
@@ -328,7 +335,11 @@ impl Engine {
             let txn = this.db.begin_read()?;
             let dirty = txn.read_dirty()?;
             if let Some(pathid) = dirty.get_pathid_for_counter(counter)? {
-                match this.build_job(&txn, &txn.read_tree()?, pathid) {
+                let tree = txn.read_tree()?;
+                let cache = txn.read_cache()?;
+                let blobs = txn.read_blobs()?;
+                let marks = txn.read_marks()?;
+                match build_job(&tree, &cache, &blobs, &marks, pathid) {
                     Ok(None) => return Ok(None),
                     Ok(Some(job)) => {
                         return Ok(Some((JobId(counter), job)));
@@ -358,10 +369,12 @@ impl Engine {
             let txn = this.db.begin_read()?;
             let tree = txn.read_tree()?;
             let dirty = txn.read_dirty()?;
+            let cache = txn.read_cache()?;
+            let blobs = txn.read_blobs()?;
+            let marks = txn.read_marks()?;
             if let Some(pathid) = tree.resolve(loc)? {
                 if let Some(counter) = dirty.get_counter(pathid)? {
-                    return Ok(this
-                        .build_job(&txn, &tree, pathid)?
+                    return Ok(build_job(&tree, &cache, &blobs, &marks, pathid)?
                         .map(|job| (JobId(counter), job)));
                 }
             }
@@ -384,8 +397,12 @@ impl Engine {
                 .get_failed_jobs()?
                 .into_iter()
                 .collect::<HashMap<JobId, RetryJob>>();
+            let cache = txn.read_cache()?;
+            let blobs = txn.read_blobs()?;
+            let marks = txn.read_marks()?;
+
             while let Some((pathid, counter)) = dirty.next_dirty(start_counter)? {
-                if let Some(job) = this.build_job(&txn, &tree, pathid)? {
+                if let Some(job) = build_job(&tree, &cache, &blobs, &marks, pathid)? {
                     let job_id = JobId(counter);
                     ret.push((job_id, job, failed.remove(&job_id)));
                 }
@@ -395,104 +412,6 @@ impl Engine {
             Ok::<_, StorageError>(ret)
         })
         .await?
-    }
-
-    /// Build a job from a path, if possible.
-    fn build_job(
-        &self,
-        txn: &ArenaReadTransaction,
-        tree: &impl TreeReadOperations,
-        pathid: PathId,
-    ) -> Result<Option<StorageJob>, StorageError> {
-        let cache = txn.read_cache()?;
-        let blobs = txn.read_blobs()?;
-
-        let mut want_protect_blob = false;
-        let mut want_unprotect_blob = false;
-        let mut want_download = false;
-        let mut want_realize = false;
-        let mut want_unrealize = false;
-        match txn.read_marks()?.get(tree, pathid)? {
-            Mark::Watch => {
-                want_unprotect_blob = true;
-                want_unrealize = true;
-            }
-            Mark::Default => {
-                want_unprotect_blob = true;
-            }
-            Mark::Keep => {
-                want_protect_blob = true;
-                want_download = true;
-                want_unrealize = true;
-            }
-            Mark::Own => {
-                want_protect_blob = true;
-                want_download = true;
-                want_realize = true;
-            }
-        };
-
-        let mut should_protect_blob = false;
-        let mut should_unprotect_blob = false;
-        let mut should_download = None;
-        let mut should_realize = None;
-        let mut should_unrealize = None;
-
-        if let Some(cached) = cache.file_at_pathid(pathid)? {
-            let version = cached.version.clone();
-            let is_local = cached.is_local();
-
-            if let Some(hash) = version.indexed_hash() {
-                if want_unrealize
-                    && is_local
-                    && cache.remote_availability(tree, pathid, hash)?.is_some()
-                {
-                    should_unrealize = Some(hash.clone());
-                }
-                if want_realize && !is_local {
-                    should_realize = Some(hash.clone());
-                }
-            }
-            if !is_local {
-                let blob = blobs.get_with_pathid(pathid)?;
-                if let Some(blob) = &blob {
-                    if blob.queue == LruQueueId::Protected {
-                        should_unprotect_blob = want_unprotect_blob;
-                    } else {
-                        should_protect_blob = want_protect_blob;
-                    }
-                }
-                if want_download
-                    && blob
-                        .map(|b| b.cache_status())
-                        .unwrap_or(CacheStatus::Missing)
-                        != CacheStatus::Verified
-                {
-                    should_download = version.indexed_hash().cloned();
-                }
-            }
-        }
-        if should_protect_blob {
-            return Ok(Some(StorageJob::ProtectBlob(pathid)));
-        }
-        if should_unprotect_blob {
-            return Ok(Some(StorageJob::UnprotectBlob(pathid)));
-        }
-        if let Some(hash) = should_download {
-            let path = tree.backtrack(pathid)?;
-            return Ok(Some(StorageJob::External(Job::Download(path, hash))));
-        }
-        if let Some(hash) = should_realize {
-            return Ok(Some(StorageJob::Realize { pathid, hash }));
-        }
-        if let Some(index_hash) = should_unrealize {
-            return Ok(Some(StorageJob::Unrealize {
-                pathid,
-                indexed_hash: index_hash,
-            }));
-        }
-
-        Ok(None)
     }
 
     fn delete_range(&self, beg: u64, end: u64) -> Result<(), StorageError> {
@@ -572,6 +491,102 @@ impl Engine {
             }
         }
     }
+}
+
+/// Build a job from a path, if possible.
+fn build_job(
+    tree: &impl TreeReadOperations,
+    cache: &impl CacheReadOperations,
+    blobs: &impl BlobReadOperations,
+    marks: &impl MarkReadOperations,
+    pathid: PathId,
+) -> Result<Option<StorageJob>, StorageError> {
+    let mut want_protect_blob = false;
+    let mut want_unprotect_blob = false;
+    let mut want_download = false;
+    let mut want_realize = false;
+    let mut want_unrealize = false;
+    match marks.get(tree, pathid)? {
+        Mark::Watch => {
+            want_unprotect_blob = true;
+            want_unrealize = true;
+        }
+        Mark::Default => {
+            want_unprotect_blob = true;
+        }
+        Mark::Keep => {
+            want_protect_blob = true;
+            want_download = true;
+            want_unrealize = true;
+        }
+        Mark::Own => {
+            want_protect_blob = true;
+            want_download = true;
+            want_realize = true;
+        }
+    };
+
+    let mut should_protect_blob = false;
+    let mut should_unprotect_blob = false;
+    let mut should_download = None;
+    let mut should_realize = None;
+    let mut should_unrealize = None;
+
+    if let Some(cached) = cache.file_at_pathid(pathid)? {
+        let version = cached.version.clone();
+        let is_local = cached.is_local();
+
+        if let Some(hash) = version.indexed_hash() {
+            if want_unrealize
+                && is_local
+                && cache.remote_availability(tree, pathid, hash)?.is_some()
+            {
+                should_unrealize = Some(hash.clone());
+            }
+            if want_realize && !is_local {
+                should_realize = Some(hash.clone());
+            }
+        }
+        if !is_local {
+            let blob = blobs.get_with_pathid(pathid)?;
+            if let Some(blob) = &blob {
+                if blob.queue == LruQueueId::Protected {
+                    should_unprotect_blob = want_unprotect_blob;
+                } else {
+                    should_protect_blob = want_protect_blob;
+                }
+            }
+            if want_download
+                && blob
+                    .map(|b| b.cache_status())
+                    .unwrap_or(CacheStatus::Missing)
+                    != CacheStatus::Verified
+            {
+                should_download = version.indexed_hash().cloned();
+            }
+        }
+    }
+    if should_protect_blob {
+        return Ok(Some(StorageJob::ProtectBlob(pathid)));
+    }
+    if should_unprotect_blob {
+        return Ok(Some(StorageJob::UnprotectBlob(pathid)));
+    }
+    if let Some(hash) = should_download {
+        let path = tree.backtrack(pathid)?;
+        return Ok(Some(StorageJob::External(Job::Download(path, hash))));
+    }
+    if let Some(hash) = should_realize {
+        return Ok(Some(StorageJob::Realize { pathid, hash }));
+    }
+    if let Some(index_hash) = should_unrealize {
+        return Ok(Some(StorageJob::Unrealize {
+            pathid,
+            indexed_hash: index_hash,
+        }));
+    }
+
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -1514,7 +1529,11 @@ mod tests {
         let jobs = fixture.engine.all_jobs().await?;
         assert_eq!(1, jobs.len());
         assert_eq!(
-            (JobId(1), StorageJob::External(Job::Download(barfile, test_hash())), None),
+            (
+                JobId(1),
+                StorageJob::External(Job::Download(barfile, test_hash())),
+                None
+            ),
             jobs[0]
         );
 
@@ -1532,7 +1551,9 @@ mod tests {
         assert_eq!(1, jobs.len());
         let job_id = jobs[0].0;
 
-        fixture.engine.job_finished(job_id, Err(anyhow::anyhow!("fake error")))?;
+        fixture
+            .engine
+            .job_finished(job_id, Err(anyhow::anyhow!("fake error")))?;
 
         let jobs = fixture.engine.all_jobs().await?;
         assert_eq!(1, jobs.len());
@@ -1556,15 +1577,17 @@ mod tests {
         let mut jobs = fixture.engine.all_jobs().await?;
         assert_eq!(2, jobs.len());
         jobs.sort_by_key(|j| j.0.as_u64());
-        
+
         let job1_id = jobs[0].0;
-        
-        fixture.engine.job_finished(job1_id, Err(anyhow::anyhow!("error")))?;
-        
+
+        fixture
+            .engine
+            .job_finished(job1_id, Err(anyhow::anyhow!("error")))?;
+
         let mut jobs = fixture.engine.all_jobs().await?;
         assert_eq!(2, jobs.len());
         jobs.sort_by_key(|j| j.0.as_u64());
-        
+
         assert!(jobs[0].2.is_some());
         assert!(jobs[1].2.is_none());
 
