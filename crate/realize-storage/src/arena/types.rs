@@ -634,6 +634,203 @@ impl ByteConvertible<FailedJobTableEntry> for FailedJobTableEntry {
     }
 }
 
+/// Some change the [super::engine::Engine] finds necessary.
+#[derive(Eq, PartialEq, Debug, Clone)]
+pub enum Job {
+    // TODO: use named fields
+    Download(Path, Hash),
+}
+
+impl Job {
+    /// Return the path the job is for.
+    pub fn path(&self) -> &Path {
+        match self {
+            Self::Download(path, _) => path,
+        }
+    }
+
+    /// Return the hash the job is for.
+    pub fn hash(&self) -> &Hash {
+        match self {
+            Self::Download(_, h) => h,
+        }
+    }
+}
+
+/// An extended representation of [Job] that includes jobs not exposed
+/// outside of this crate.
+#[derive(Eq, PartialEq, Debug, Clone)]
+pub(crate) enum StorageJob {
+    External(Job),
+
+    /// Move indexed file containing the given version into the cache.
+    ///
+    /// If the cache already has a newer version, the indexed file is
+    /// just dropped.
+    Unrealize {
+        pathid: PathId,
+        indexed_hash: Hash,
+    },
+
+    /// Realize the given file with `counter`, moving `Hash` from
+    /// cache to the index, currently containing nothing or `Hash`.
+    Realize {
+        pathid: PathId,
+        hash: Hash,
+    },
+
+    /// Move the blob to the protected queue.
+    ProtectBlob(PathId),
+
+    /// Move the blob to the unprotected queue.
+    UnprotectBlob(PathId),
+}
+
+impl StorageJob {
+    pub(crate) fn into_external(self) -> Option<Job> {
+        match self {
+            Self::External(job) => Some(job),
+            _ => None,
+        }
+    }
+}
+
+/// An entry in the job table.
+#[allow(dead_code)] // Not used yet
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub(crate) struct JobTableEntry {
+    /// Dirty index of the last update.
+    pub dirty_index: u64,
+    /// The job to execute.
+    pub job: StorageJob,
+    /// Number of times the job failed.
+    pub failure_count: u32,
+    /// Retry information if the job failed or is waiting for peers.
+    pub retry: Option<RetryJob>,
+}
+
+impl NamedType for JobTableEntry {
+    fn typename() -> &'static str {
+        "JobTableEntry"
+    }
+}
+
+impl ByteConvertible<JobTableEntry> for JobTableEntry {
+    fn from_bytes(data: &[u8]) -> Result<JobTableEntry, ByteConversionError> {
+        let message_reader = serialize_packed::read_message(&mut &data[..], ReaderOptions::new())?;
+        let msg: engine_capnp::job_table_entry::Reader =
+            message_reader.get_root::<engine_capnp::job_table_entry::Reader>()?;
+
+        let job = parse_storage_job(msg.get_job()?)?;
+        let retry = match msg.get_retry().which()? {
+            engine_capnp::job_table_entry::retry::None(()) => None,
+            engine_capnp::job_table_entry::retry::After(after_time) => {
+                Some(RetryJob::After(UnixTime::from_secs(after_time)))
+            }
+            engine_capnp::job_table_entry::retry::WhenPeerConnects(()) => {
+                Some(RetryJob::WhenPeerConnects)
+            }
+        };
+
+        Ok(JobTableEntry {
+            dirty_index: msg.get_dirty_index(),
+            job,
+            failure_count: msg.get_failure_count(),
+            retry,
+        })
+    }
+
+    fn to_bytes(&self) -> Result<Vec<u8>, ByteConversionError> {
+        let mut message = ::capnp::message::Builder::new_default();
+        let mut builder: engine_capnp::job_table_entry::Builder =
+            message.init_root::<engine_capnp::job_table_entry::Builder>();
+
+        builder.set_dirty_index(self.dirty_index);
+        fill_storage_job(builder.reborrow().init_job(), &self.job);
+        builder.set_failure_count(self.failure_count);
+
+        match &self.retry {
+            None => {
+                builder.get_retry().set_none(());
+            }
+            Some(RetryJob::After(time)) => {
+                builder.get_retry().set_after(time.as_secs());
+            }
+            Some(RetryJob::WhenPeerConnects) => {
+                builder.get_retry().set_when_peer_connects(());
+            }
+        }
+
+        let mut buffer: Vec<u8> = Vec::new();
+        serialize_packed::write_message(&mut buffer, &message)?;
+
+        Ok(buffer)
+    }
+}
+
+fn parse_storage_job(
+    reader: engine_capnp::storage_job::Reader<'_>,
+) -> Result<StorageJob, ByteConversionError> {
+    match reader.which()? {
+        engine_capnp::storage_job::Which::Download(download) => {
+            let download = download?;
+            Ok(StorageJob::External(Job::Download(
+                parse_path(download.get_path()?)?,
+                parse_hash(download.get_hash()?)?,
+            )))
+        }
+        engine_capnp::storage_job::Which::Unrealize(unrealize) => {
+            let unrealize = unrealize?;
+            Ok(StorageJob::Unrealize {
+                pathid: PathId(unrealize.get_pathid()),
+                indexed_hash: parse_hash(unrealize.get_indexed_hash()?)?,
+            })
+        }
+        engine_capnp::storage_job::Which::Realize(realize) => {
+            let realize = realize?;
+            Ok(StorageJob::Realize {
+                pathid: PathId(realize.get_pathid()),
+                hash: parse_hash(realize.get_hash()?)?,
+            })
+        }
+        engine_capnp::storage_job::Which::ProtectBlob(pathid) => {
+            Ok(StorageJob::ProtectBlob(PathId(pathid)))
+        }
+        engine_capnp::storage_job::Which::UnprotectBlob(pathid) => {
+            Ok(StorageJob::UnprotectBlob(PathId(pathid)))
+        }
+    }
+}
+
+fn fill_storage_job(mut builder: engine_capnp::storage_job::Builder<'_>, job: &StorageJob) {
+    match job {
+        StorageJob::External(Job::Download(path, hash)) => {
+            let mut download = builder.init_download();
+            download.set_path(path.as_str());
+            download.set_hash(&hash.0);
+        }
+        StorageJob::Unrealize {
+            pathid,
+            indexed_hash,
+        } => {
+            let mut unrealize = builder.init_unrealize();
+            unrealize.set_pathid(pathid.as_u64());
+            unrealize.set_indexed_hash(&indexed_hash.0);
+        }
+        StorageJob::Realize { pathid, hash } => {
+            let mut realize = builder.init_realize();
+            realize.set_pathid(pathid.as_u64());
+            realize.set_hash(&hash.0);
+        }
+        StorageJob::ProtectBlob(pathid) => {
+            builder.set_protect_blob(pathid.as_u64());
+        }
+        StorageJob::UnprotectBlob(pathid) => {
+            builder.set_unprotect_blob(pathid.as_u64());
+        }
+    }
+}
+
 fn parse_hash(hash: &[u8]) -> Result<Hash, ByteConversionError> {
     let hash: [u8; 32] = hash
         .try_into()
@@ -2041,6 +2238,93 @@ mod tests {
         assert_eq!(
             entry,
             FailedJobTableEntry::from_bytes(entry.clone().to_bytes()?.as_slice())?
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn convert_job_table_entry_external_download() -> anyhow::Result<()> {
+        let entry = JobTableEntry {
+            dirty_index: 42,
+            job: StorageJob::External(Job::Download(
+                realize_types::Path::parse("foo/bar.txt")?,
+                Hash([0xab; 32]),
+            )),
+            failure_count: 0,
+            retry: None,
+        };
+
+        assert_eq!(
+            entry,
+            JobTableEntry::from_bytes(entry.to_bytes()?.as_slice())?
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn convert_job_table_entry_unrealize_retry_after() -> anyhow::Result<()> {
+        let entry = JobTableEntry {
+            dirty_index: 100,
+            job: StorageJob::Unrealize {
+                pathid: PathId(7),
+                indexed_hash: Hash([0x12; 32]),
+            },
+            failure_count: 2,
+            retry: Some(RetryJob::After(UnixTime::from_secs(1234567890))),
+        };
+
+        assert_eq!(
+            entry,
+            JobTableEntry::from_bytes(entry.to_bytes()?.as_slice())?
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn convert_job_table_entry_realize_retry_when_peer_connects() -> anyhow::Result<()> {
+        let entry = JobTableEntry {
+            dirty_index: 256,
+            job: StorageJob::Realize {
+                pathid: PathId(99),
+                hash: Hash([0x34; 32]),
+            },
+            failure_count: 1,
+            retry: Some(RetryJob::WhenPeerConnects),
+        };
+
+        assert_eq!(
+            entry,
+            JobTableEntry::from_bytes(entry.to_bytes()?.as_slice())?
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn convert_job_table_entry_blob_protection() -> anyhow::Result<()> {
+        let protect = JobTableEntry {
+            dirty_index: 10,
+            job: StorageJob::ProtectBlob(PathId(55)),
+            failure_count: 0,
+            retry: None,
+        };
+        assert_eq!(
+            protect,
+            JobTableEntry::from_bytes(protect.to_bytes()?.as_slice())?
+        );
+
+        let unprotect = JobTableEntry {
+            dirty_index: 11,
+            job: StorageJob::UnprotectBlob(PathId(56)),
+            failure_count: 4,
+            retry: Some(RetryJob::After(UnixTime::from_secs(987654321))),
+        };
+        assert_eq!(
+            unprotect,
+            JobTableEntry::from_bytes(unprotect.to_bytes()?.as_slice())?
         );
 
         Ok(())

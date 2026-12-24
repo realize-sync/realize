@@ -6,10 +6,9 @@ use super::mark::{MarkReadOperations, ReadableOpenMark, WritableOpenMark};
 use super::peer::{PeersReadOperations, ReadableOpenPeers, WritableOpenPeers};
 use super::settings::{Settings, WritableOpenSettings};
 use super::tree::{ReadableOpenTree, Tree, TreeReadOperations, WritableOpenTree};
-use super::types::{BlobId, Layer};
 use super::types::{
-    BlobTableEntry, CacheTableEntry, FailedJobTableEntry, HistoryTableEntry, MarkTableEntry,
-    PeerTableEntry, QueueTableEntry,
+    BlobId, BlobTableEntry, CacheTableEntry, FailedJobTableEntry, HistoryTableEntry, JobTableEntry,
+    Layer, MarkTableEntry, PeerTableEntry, QueueTableEntry,
 };
 use crate::StorageError;
 use crate::arena::types::SettingsTableEntry;
@@ -158,6 +157,12 @@ const DIRTY_COUNTER_TABLE: TableDefinition<(), u64> = TableDefinition::new("dirt
 const FAILED_JOB_TABLE: TableDefinition<u64, Holder<FailedJobTableEntry>> =
     TableDefinition::new("failed_job");
 
+/// Stores jobs for dirty paths.
+///
+/// Key: PathId
+/// Value: JobTableEntry
+const JOB_TABLE: TableDefinition<PathId, Holder<JobTableEntry>> = TableDefinition::new("job");
+
 /// Maps partial inode value to [PartialPathId].
 ///
 /// In most cases, pathids are converted to inodes directly. In some cases, however
@@ -278,6 +283,7 @@ impl ArenaDatabase {
             let dirty_log_table = txn.open_table(DIRTY_LOG_TABLE)?;
             txn.open_table(DIRTY_COUNTER_TABLE)?;
             txn.open_table(FAILED_JOB_TABLE)?;
+            txn.open_table(JOB_TABLE)?;
             txn.open_table(PATHID_TO_INODE_TABLE)?;
             txn.open_table(INODE_TO_PATHID_TABLE)?;
 
@@ -949,6 +955,7 @@ mod tests {
         txn.read_marks()?;
         txn.read_dirty()?;
         txn.read_history()?;
+        txn.inner.open_table(JOB_TABLE)?;
 
         Ok(())
     }

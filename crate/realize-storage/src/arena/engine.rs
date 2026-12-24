@@ -4,13 +4,13 @@ use super::db::{ArenaDatabase, ArenaReadTransaction};
 use super::dirty::DirtyReadOperations;
 use super::mark::MarkExt;
 use super::tree::{TreeExt, TreeLoc};
-use super::types::{CacheStatus, LruQueueId};
+use super::types::{CacheStatus, Job, LruQueueId, StorageJob};
 use crate::arena::dirty::DirtyExt;
 use crate::arena::tree::TreeReadOperations;
 use crate::arena::types::RetryJob;
 use crate::types::{JobId, PathId};
 use crate::{Mark, StorageError};
-use realize_types::{Hash, Path, UnixTime};
+use realize_types::UnixTime;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -18,67 +18,6 @@ use tokio::sync::watch;
 use tokio::sync::{broadcast, mpsc};
 use tokio::{task, time};
 use tokio_stream::wrappers::ReceiverStream;
-
-/// Some change the [Engine] finds necessary.
-#[derive(Eq, PartialEq, Debug, Clone)]
-pub enum Job {
-    // TODO: use named fields
-    Download(Path, Hash),
-}
-
-impl Job {
-    /// Return the path the job is for.
-    pub fn path(&self) -> &Path {
-        match self {
-            Self::Download(path, _) => path,
-        }
-    }
-
-    /// Return the hash the job is for.
-    pub fn hash(&self) -> &Hash {
-        match self {
-            Self::Download(_, h) => h,
-        }
-    }
-}
-
-/// An extended representation of [Job] that includes jobs not exposed
-/// outside of this crate.
-#[derive(Eq, PartialEq, Debug, Clone)]
-pub(crate) enum StorageJob {
-    External(Job),
-
-    /// Move indexed file containing the given version into the cache.
-    ///
-    /// If the cache already has a newer version, the indexed file is
-    /// just dropped.
-    Unrealize {
-        pathid: PathId,
-        indexed_hash: Hash,
-    },
-
-    /// Realize the given file with `counter`, moving `Hash` from
-    /// cache to the index, currently containing nothing or `Hash`.
-    Realize {
-        pathid: PathId,
-        hash: Hash,
-    },
-
-    /// Move the blob to the protected queue.
-    ProtectBlob(PathId),
-
-    /// Move the blob to the unprotected queue.
-    UnprotectBlob(PathId),
-}
-
-impl StorageJob {
-    pub(crate) fn into_external(self) -> Option<Job> {
-        match self {
-            Self::External(job) => Some(job),
-            _ => None,
-        }
-    }
-}
 
 /// The result of processing a job.
 ///
@@ -648,7 +587,7 @@ mod tests {
     use crate::utils::hash;
     use assert_fs::TempDir;
     use futures::StreamExt as _;
-    use realize_types::{Arena, Peer, UnixTime};
+    use realize_types::{Arena, Hash, Path, Peer, UnixTime};
     use std::sync::Arc;
     use std::time::Duration;
     use tokio::time;

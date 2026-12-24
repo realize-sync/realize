@@ -1,5 +1,5 @@
 use crate::arena::db::ArenaDatabase;
-use crate::arena::engine::StorageJob;
+use crate::arena::types::StorageJob;
 use crate::config::WatcherConfig;
 use anyhow::Context;
 use arena::engine::Engine;
@@ -27,11 +27,11 @@ mod types;
 pub mod utils;
 
 pub use arena::blob::{Blob, BlobIncomplete};
-pub use arena::engine::{Job, JobStatus};
+pub use arena::engine::JobStatus;
 pub use arena::notifier::Notification;
 pub use arena::notifier::Progress;
 pub use arena::types::{
-    CacheStatus, DirMetadata, FileMetadata, FileRealm, Mark, Metadata, RemoteAvailability,
+    CacheStatus, DirMetadata, FileMetadata, FileRealm, Job, Mark, Metadata, RemoteAvailability,
     RetryJob, Version,
 };
 pub use error::{SanityCheck, StorageError};
