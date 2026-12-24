@@ -3,6 +3,20 @@
 Each section describes a planned change. Sections should be tagged,
 for easy reference, and end with a detailled and numbered task list.
 
+## rethink job processing
+
+Current job processing is complicated and has proven fragile.
+This needs some re-thinking.
+
+Initial plan:
+1. store jobs in the database in JOB_TABLE with key PathId and type JobTableEntry. JobTableEntry contains the dirty index that corresponds to its last update.
+2. process the content of the dirty table, create jobs (using the same logic as build_job in engine.rs) and then clear the dirty entries. Switch engine.rs to reading and updating the JobTableEntry
+3. eliminate the dirty tables entirely, replacing them with a set of PathIds kept in-memory and used to add entries to JobTableEntry in a before_commit
+
+## upgrade to redb 3 {#redb3}
+
+Upgrade redb to version 3.
+
 ## ignore mark replaces exclude {#ignore}
 
 Introduce the mark "ignore". Ignored files:
