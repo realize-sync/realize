@@ -17,10 +17,10 @@ pub mod engine;
 pub mod fs;
 mod history;
 pub mod index;
-mod jobs;
 pub mod mark;
 pub mod notifier;
 mod peer;
+mod processor;
 pub mod reader;
 pub mod rsync;
 mod settings;
@@ -82,8 +82,11 @@ impl ArenaStorage {
 
         let engine = Engine::new(Arc::clone(&db), job_retry_strategy);
         tasks.spawn({
-            let processor =
-                jobs::StorageJobProcessor::new(Arc::clone(&db), Arc::clone(&engine), tasks.clone());
+            let processor = processor::StorageJobProcessor::new(
+                Arc::clone(&db),
+                Arc::clone(&engine),
+                tasks.clone(),
+            );
             let shutdown = shutdown.clone();
             async move { processor.process_jobs(shutdown).await }
         });
