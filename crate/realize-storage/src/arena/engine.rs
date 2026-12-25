@@ -223,7 +223,7 @@ impl Engine {
         self: &Arc<Engine>,
         tx: mpsc::Sender<(JobId, StorageJob)>,
     ) -> anyhow::Result<()> {
-        let mut watch = self.db.dirty().subscribe();
+        let mut watch = self.db.dirty().watch();
         let mut start_counter = 1;
         let mut retry_lower_bound = None;
         let mut retry_jobs_missing_peers = self.retry_jobs_missing_peers.subscribe();
@@ -494,7 +494,7 @@ impl Engine {
 }
 
 /// Build a job from a path, if possible.
-fn build_job(
+pub(crate) fn build_job(
     tree: &impl TreeReadOperations,
     cache: &impl CacheReadOperations,
     blobs: &impl BlobReadOperations,

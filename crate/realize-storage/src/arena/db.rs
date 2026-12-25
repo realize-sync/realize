@@ -11,6 +11,7 @@ use super::types::{
     Layer, MarkTableEntry, PeerTableEntry, QueueTableEntry,
 };
 use crate::StorageError;
+use crate::arena::job::{JobReadOperations, ReadableOpenJob, WritableOpenJob};
 use crate::arena::types::SettingsTableEntry;
 use crate::error::SanityCheck;
 use crate::types::{PartialInode, PathId};
@@ -678,6 +679,7 @@ impl<'db> ArenaWriteTransaction<'db> {
     pub(crate) fn write_dirty(&self) -> Result<WritableOpenDirty<'_>, StorageError> {
         Ok(WritableOpenDirty::new(
             self.tag,
+            &self.before_commit,
             &self.after_commit,
             &self.subsystems.dirty,
             self.inner
@@ -688,6 +690,27 @@ impl<'db> ArenaWriteTransaction<'db> {
             self.inner.open_table(DIRTY_COUNTER_TABLE)?,
         ))
     }
+
+    #[track_caller]
+    #[allow(dead_code)] // work in progress
+    pub(crate) fn read_jobs(&self) -> Result<impl JobReadOperations, StorageError> {
+        Ok(ReadableOpenJob::new(
+            self.inner
+                .open_table(JOB_TABLE)
+                .map_err(|e| StorageError::open_table(e, Location::caller()))?,
+        ))
+    }
+
+    #[track_caller]
+    pub(crate) fn write_jobs(&self) -> Result<WritableOpenJob<'_>, StorageError> {
+        Ok(WritableOpenJob::new(
+            self.tag,
+            self.inner
+                .open_table(JOB_TABLE)
+                .map_err(|e| StorageError::open_table(e, Location::caller()))?,
+        ))
+    }
+
     #[allow(dead_code)]
     #[track_caller]
     pub(crate) fn read_history(&self) -> Result<impl HistoryReadOperations, StorageError> {
@@ -782,6 +805,16 @@ impl<'db> ArenaReadTransaction<'db> {
                 .map_err(|e| StorageError::open_table(e, Location::caller()))?,
             self.inner.open_table(DIRTY_LOG_TABLE)?,
             self.inner.open_table(FAILED_JOB_TABLE)?,
+        ))
+    }
+
+    #[track_caller]
+    #[allow(dead_code)] // work in progress
+    pub(crate) fn read_jobs(&self) -> Result<impl JobReadOperations, StorageError> {
+        Ok(ReadableOpenJob::new(
+            self.inner
+                .open_table(JOB_TABLE)
+                .map_err(|e| StorageError::open_table(e, Location::caller()))?,
         ))
     }
 

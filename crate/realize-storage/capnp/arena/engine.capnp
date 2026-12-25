@@ -46,24 +46,21 @@ struct StorageJob {
 
 # An entry in the job table.
 struct JobTableEntry {
-  # Dirty index of the last update.
-  dirtyIndex @0: UInt64;
-
   # The job to execute.
-  job @1: StorageJob;
+  job @0: StorageJob;
 
   # Number of times the job failed.
-  failureCount @2: UInt32;
+  failureCount @1: UInt32;
 
   retry: union {
     # Ready to run immediately.
-    none @3: Void;
+    none @2: Void;
 
     # Don't retry until that time.
     #
     # Time is seconds since the beginning of the Unix epoch.
-    after @4: UInt64;
+    after @3: UInt64;
 
-    whenPeerConnects @5: Void;
+    whenPeerConnects @4: Void;
   }
 }

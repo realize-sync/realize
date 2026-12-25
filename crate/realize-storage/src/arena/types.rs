@@ -699,14 +699,22 @@ impl StorageJob {
 #[allow(dead_code)] // Not used yet
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub(crate) struct JobTableEntry {
-    /// Dirty index of the last update.
-    pub dirty_index: u64,
     /// The job to execute.
     pub job: StorageJob,
     /// Number of times the job failed.
     pub failure_count: u32,
     /// Retry information if the job failed or is waiting for peers.
     pub retry: Option<RetryJob>,
+}
+
+impl JobTableEntry {
+    pub(crate) fn new(job: StorageJob) -> Self {
+        Self {
+            job,
+            failure_count: 0,
+            retry: None,
+        }
+    }
 }
 
 impl NamedType for JobTableEntry {
@@ -733,7 +741,6 @@ impl ByteConvertible<JobTableEntry> for JobTableEntry {
         };
 
         Ok(JobTableEntry {
-            dirty_index: msg.get_dirty_index(),
             job,
             failure_count: msg.get_failure_count(),
             retry,
@@ -745,7 +752,6 @@ impl ByteConvertible<JobTableEntry> for JobTableEntry {
         let mut builder: engine_capnp::job_table_entry::Builder =
             message.init_root::<engine_capnp::job_table_entry::Builder>();
 
-        builder.set_dirty_index(self.dirty_index);
         fill_storage_job(builder.reborrow().init_job(), &self.job);
         builder.set_failure_count(self.failure_count);
 
@@ -2246,7 +2252,6 @@ mod tests {
     #[test]
     fn convert_job_table_entry_external_download() -> anyhow::Result<()> {
         let entry = JobTableEntry {
-            dirty_index: 42,
             job: StorageJob::External(Job::Download(
                 realize_types::Path::parse("foo/bar.txt")?,
                 Hash([0xab; 32]),
@@ -2266,7 +2271,6 @@ mod tests {
     #[test]
     fn convert_job_table_entry_unrealize_retry_after() -> anyhow::Result<()> {
         let entry = JobTableEntry {
-            dirty_index: 100,
             job: StorageJob::Unrealize {
                 pathid: PathId(7),
                 indexed_hash: Hash([0x12; 32]),
@@ -2286,7 +2290,6 @@ mod tests {
     #[test]
     fn convert_job_table_entry_realize_retry_when_peer_connects() -> anyhow::Result<()> {
         let entry = JobTableEntry {
-            dirty_index: 256,
             job: StorageJob::Realize {
                 pathid: PathId(99),
                 hash: Hash([0x34; 32]),
@@ -2306,7 +2309,6 @@ mod tests {
     #[test]
     fn convert_job_table_entry_blob_protection() -> anyhow::Result<()> {
         let protect = JobTableEntry {
-            dirty_index: 10,
             job: StorageJob::ProtectBlob(PathId(55)),
             failure_count: 0,
             retry: None,
@@ -2317,7 +2319,6 @@ mod tests {
         );
 
         let unprotect = JobTableEntry {
-            dirty_index: 11,
             job: StorageJob::UnprotectBlob(PathId(56)),
             failure_count: 4,
             retry: Some(RetryJob::After(UnixTime::from_secs(987654321))),

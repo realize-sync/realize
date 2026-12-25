@@ -1,31 +1,45 @@
 use super::db::AfterCommit;
 use super::tree::{TreeExt, TreeLoc, TreeReadOperations};
 use super::types::{FailedJobTableEntry, RetryJob};
-use crate::arena::db::Tag;
+use crate::arena::db::{BeforeCommit, Tag};
 use crate::types::PathId;
 use crate::{JobId, StorageError, utils::holder::Holder};
 use realize_types::UnixTime;
 use redb::{ReadableTable, Table};
+use std::collections::HashSet;
 use std::time::Duration;
-use tokio::sync::watch;
+use tokio::sync::{broadcast, watch};
 
 pub(crate) struct Dirty {
     watch_tx: watch::Sender<u64>,
     _watch_rx: watch::Receiver<u64>,
+
+    /// Broadcast paths whose job changed.
+    jobs_tx: broadcast::Sender<PathId>,
 }
 
 impl Dirty {
     pub(crate) fn setup(log_table: &impl ReadableTable<u64, PathId>) -> Result<Self, StorageError> {
         let last_counter = highest_counter(log_table)?;
         let (watch_tx, watch_rx) = watch::channel(last_counter);
+        let (jobs_tx, _) = broadcast::channel(32);
 
         Ok(Self {
             watch_tx,
             _watch_rx: watch_rx,
+            jobs_tx,
         })
     }
-    pub(crate) fn subscribe(&self) -> watch::Receiver<u64> {
+
+    /// Watch for modification to the dirty tables.
+    pub(crate) fn watch(&self) -> watch::Receiver<u64> {
         self.watch_tx.subscribe()
+    }
+
+    /// Subscribe to paths whose job changed.
+    #[allow(dead_code)] // work in progress
+    pub(crate) fn subscribe(&self) -> broadcast::Receiver<PathId> {
+        self.jobs_tx.subscribe()
     }
 }
 
@@ -57,17 +71,20 @@ where
 
 pub(crate) struct WritableOpenDirty<'a> {
     tag: Tag,
+    before_commit: &'a BeforeCommit,
     after_commit: &'a AfterCommit,
     dirty: &'a Dirty,
     table: Table<'a, PathId, u64>,
     log_table: Table<'a, u64, PathId>,
     failed_job_table: Table<'a, u64, Holder<'static, FailedJobTableEntry>>,
     counter_table: Table<'a, (), u64>,
+    dirty_pathids: HashSet<PathId>,
 }
 
 impl<'a> WritableOpenDirty<'a> {
     pub(crate) fn new(
         tag: Tag,
+        before_commit: &'a BeforeCommit,
         after_commit: &'a AfterCommit,
         dirty: &'a Dirty,
         dirty_table: Table<'a, PathId, u64>,
@@ -77,13 +94,48 @@ impl<'a> WritableOpenDirty<'a> {
     ) -> Self {
         Self {
             tag,
+            before_commit,
             after_commit,
             dirty,
             table: dirty_table,
             log_table,
             failed_job_table,
             counter_table,
+            dirty_pathids: HashSet::new(),
         }
+    }
+}
+
+impl<'a> Drop for WritableOpenDirty<'a> {
+    fn drop(&mut self) {
+        if self.dirty_pathids.is_empty() {
+            return;
+        }
+        let pathids = std::mem::take(&mut self.dirty_pathids);
+        let jobs_tx = self.dirty.jobs_tx.clone();
+        self.before_commit.add(move |txn| {
+            let tree = txn.read_tree()?;
+            let cache = txn.read_cache()?;
+            let blobs = txn.read_blobs()?;
+            let marks = txn.read_marks()?;
+            let mut jobs = txn.write_jobs()?;
+            let mut modified = vec![];
+            for pathid in pathids {
+                if jobs.setup(&tree, &cache, &blobs, &marks, pathid)? {
+                    modified.push(pathid);
+                }
+            }
+
+            if !modified.is_empty() {
+                txn.after_commit(move || {
+                    for pathid in modified {
+                        let _ = jobs_tx.send(pathid);
+                    }
+                });
+            }
+
+            Ok(())
+        });
     }
 }
 
@@ -312,6 +364,8 @@ impl<'a> WritableOpenDirty<'a> {
         pathid: PathId,
         reason: &'static str,
     ) -> Result<(), StorageError> {
+        self.dirty_pathids.insert(pathid);
+
         let last_counter = self.counter_table.get(())?.map(|e| e.value()).unwrap_or(0);
         let counter = last_counter + 1;
         log::debug!("[{}] Dirty pathid {pathid} ({reason}) #{counter}", self.tag);
