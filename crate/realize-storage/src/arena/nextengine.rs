@@ -6,7 +6,7 @@ use crate::types::PathId;
 use crate::{JobId, JobStatus, StorageError};
 use futures::future::BoxFuture;
 use realize_types::UnixTime;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{broadcast, mpsc};
@@ -80,7 +80,7 @@ impl NextEngine {
         set.spawn_blocking({
             let db = Arc::clone(&self.db);
             let tx = tx.clone();
-            move || scan_jobs(&db, tx, HashSet::new())
+            move || scan_jobs(&db, tx, HashMap::new())
         });
 
         // Process jobs reported on rx
@@ -123,8 +123,7 @@ impl NextEngine {
         shutdown: CancellationToken,
     ) -> Result<(), StorageError> {
         let tag = self.db.tag();
-        let mut job_map: HashMap<PathId, JobId> = HashMap::new();
-        let mut join_map: JoinMap<PathId, Result<(), StorageError>> = JoinMap::new();
+        let mut tracker = JobTracker::new();
         let mut rescan = None;
         let mut rescan_needed = false;
 
@@ -141,48 +140,40 @@ impl NextEngine {
                             return Ok(());
                         }
                         Some(JobLoopEvent::JobCancelled(pathid, jobid)) => {
-                            self.cancel(pathid, Some(jobid), &mut job_map, &mut join_map);
+                            if tracker.cancel(pathid, jobid) {
+                                log::debug!(
+                                    "[{}] Stop abandoned job #{jobid} for {pathid:?}",
+                                    self.db.tag()
+                                );
+                            }
                         }
                         Some(JobLoopEvent::ScheduleJob(pathid)) => {
                             let entry = get_job_entry(&self.db, pathid).await?;
-                            self.schedule(pathid, entry, &mut job_map, &mut join_map)?;
+                            self.schedule(pathid, entry, &mut tracker)?;
                         }
                         Some(JobLoopEvent::Scan) => {
                             if rescan.is_some() {
                                 rescan_needed = true;
                                 continue;
                             }
-                            rescan = Some(self.rescan(&job_map, &tx));
+                            rescan = Some(self.rescan(&tracker, &tx));
                         }
                     }
                 }
 
                 // Handle result from processing tasks.
-                Some((pathid, result)) = join_map.join_next() => {
-                    if !join_map.contains_key(&pathid) {
-                        job_map.remove(&pathid);
-                    }
-                    match result {
-                        Ok(Ok(())) => {}
-                        Err(join_err) => {
-                            if !join_err.is_cancelled() {
-                                // Anything but a cancel is considered unrecoverable.
-                                return Err(join_err.into());
-                            }
-                        }
-                        Ok(Err(storage_err)) => {
-                            // process_job() is supposed to catch
-                            // errors coming from the processor
-                            // andupdate the job entries to reflect
-                            // its stats.
-                            //
-                            // If it fails to do the latter, then
-                            // that's considered unrecoverable as the
-                            // database is likely in an unusable
-                            // state, so we forward it here.
-                            log::error!("[{tag}] Handling of job {pathid} failed: {storage_err}");
-                            return Err(storage_err);
-                        }
+                Some((pathid, jobid, err)) = tracker.join_next() => {
+                    if let Some(err) = err {
+                        // process_job() is supposed to catch errors
+                        // coming from the processor and update the job
+                        // entries to reflect its state.
+                        //
+                        // If it fails to do the latter, then that's
+                        // considered unrecoverable as the database is
+                        // likely in an unusable state, so we forward it
+                        // here.
+                        log::error!("[{tag}] Handling of job #{jobid} for {pathid} failed: {err}");
+                        return Err(err);
                     }
                 }
 
@@ -198,7 +189,7 @@ impl NextEngine {
                         Ok(Ok(())) => {
                             if rescan_needed {
                                 rescan_needed = false;
-                                rescan = Some(self.rescan(&job_map, &tx));
+                                rescan = Some(self.rescan(&tracker, &tx));
                             }
                         }
 
@@ -218,36 +209,7 @@ impl NextEngine {
         }
     }
 
-    /// Cancel processing for the given job.
-    ///
-    /// If `jobid` is specified, only cance if the job has the
-    /// specified id.
-    fn cancel(
-        self: &Arc<NextEngine>,
-        pathid: PathId,
-        matching: Option<JobId>,
-        job_map: &mut HashMap<PathId, JobId>,
-        join_map: &mut JoinMap<PathId, Result<(), StorageError>>,
-    ) {
-        let jobid = match job_map.get(&pathid) {
-            Some(id) => *id,
-            None => {
-                return;
-            }
-        };
-        if matching.is_some_and(|id| id != jobid) {
-            return;
-        }
-        job_map.remove(&pathid);
-        if join_map.abort(&pathid) {
-            log::debug!(
-                "[{}] Stop abandoned job #{jobid} for {pathid:?}",
-                self.db.tag()
-            );
-        }
-    }
-
-    /// Schedule processor for the given job.
+    /// Schedule processor for the given job, if any.
     ///
     /// This does nothing if the exact same job is already being processed. Otherwise, it
     /// cancels or replaces whatever job is running.
@@ -255,40 +217,41 @@ impl NextEngine {
         self: &Arc<NextEngine>,
         pathid: PathId,
         entry: Option<JobTableEntry>,
-        job_map: &mut HashMap<PathId, JobId>,
-        join_map: &mut JoinMap<PathId, Result<(), StorageError>>,
+        tracker: &mut JobTracker,
     ) -> Result<(), StorageError> {
         let tag = self.db.tag();
 
-        match entry {
-            None => {
-                self.cancel(pathid, None, job_map, join_map);
-            }
-            Some(entry) => {
-                if job_map.get(&pathid).is_some_and(|c| *c == entry.id) {
-                    // Leave it is place
-                    return Ok(());
-                }
+        if entry
+            .as_ref()
+            .is_some_and(|e| tracker.is_processing(pathid, e.id))
+        {
+            // Already running; leave it in place
+            return Ok(());
+        }
 
-                if entry.failure_count > 0 && entry.backoff.is_none() {
-                    self.cancel(pathid, None, job_map, join_map);
-                    return Ok(());
-                }
+        // From this point on, we know we're going to cancel or
+        // replace any existing task.
+        if let Some(jobid) = tracker.cancel_for_path(pathid) {
+            log::debug!(
+                "[{}] Stop abandoned job #{jobid} for {pathid:?}",
+                self.db.tag()
+            );
+        }
 
-                let replaced = job_map.insert(pathid, entry.id).is_some();
+        // Schedule another task, if necessary.
+        if let Some(entry) = entry
+            && (entry.failure_count == 0 || entry.backoff.is_some())
+        {
+            log::debug!(
+                "[{tag}] Start job #{} for {pathid:?}: {:?}",
+                entry.id,
+                entry.job
+            );
 
-                log::debug!(
-                    "[{tag}] {} job #{} for {pathid:?}: {:?}",
-                    if replaced { "Replace" } else { "Start" },
-                    entry.id,
-                    entry.job
-                );
-
-                join_map.spawn(pathid, {
-                    let this = Arc::clone(self);
-                    async move { this.process_job(pathid, entry).await }
-                });
-            }
+            tracker.spawn(pathid, entry.id, {
+                let this = Arc::clone(self);
+                async move { this.process_job(pathid, entry).await }
+            });
         }
 
         Ok(())
@@ -381,12 +344,12 @@ impl NextEngine {
     ///
     /// The re-scan also compares with the set of known jobs in
     /// `job_map` in case these jobs have been deleted.
-    fn rescan<T>(
+    fn rescan(
         &self,
-        job_map: &HashMap<PathId, T>,
+        jobs: &JobTracker,
         tx: &mpsc::Sender<JobLoopEvent>,
     ) -> JoinHandle<Result<(), StorageError>> {
-        let active = job_map.keys().copied().collect::<HashSet<_>>();
+        let active = jobs.processing().collect::<HashMap<_, _>>();
         let db = Arc::clone(&self.db);
         let tx = tx.clone();
 
@@ -409,6 +372,93 @@ enum JobLoopEvent {
     Scan,
 }
 
+/// Track processing jobs and associated information.
+struct JobTracker {
+    job_map: HashMap<PathId, JobId>,
+    join_map: JoinMap<PathId, Result<(), StorageError>>,
+}
+
+impl JobTracker {
+    fn new() -> Self {
+        Self {
+            job_map: HashMap::new(),
+            join_map: JoinMap::new(),
+        }
+    }
+
+    /// Cancel a specific job, if it is being processed.
+    ///
+    /// Return true if a job was cancelled
+    fn cancel(&mut self, pathid: PathId, jobid: JobId) -> bool {
+        if self.is_processing(pathid, jobid) {
+            self.cancel_for_path(pathid).is_some()
+        } else {
+            false
+        }
+    }
+
+    /// Report the ids of all jobs being processed.
+    fn processing(&self) -> impl Iterator<Item = (PathId, JobId)> {
+        self.job_map.iter().map(|(k, v)| (*k, *v))
+    }
+
+    /// Cancel any job processing `pathid`.
+    ///
+    /// Return the id of the job that was cancelled.
+    fn cancel_for_path(&mut self, pathid: PathId) -> Option<JobId> {
+        let jobid = self.job_map.remove(&pathid);
+        if jobid.is_some() && self.join_map.abort(&pathid) {
+            jobid
+        } else {
+            None
+        }
+    }
+
+    /// Checks whether a specific job is being processed.
+    fn is_processing(&self, pathid: PathId, id: JobId) -> bool {
+        self.job_map.get(&pathid).is_some_and(|v| *v == id)
+    }
+
+    /// Schedule processing for the given job.
+    ///
+    /// Return the ID of the job that was just replaced, if any.
+    fn spawn<F>(&mut self, pathid: PathId, jobid: JobId, task: F) -> Option<JobId>
+    where
+        F: Future<Output = Result<(), StorageError>> + Send + 'static,
+    {
+        let replaced = self.job_map.insert(pathid, jobid);
+        self.join_map.spawn(pathid, task);
+
+        replaced
+    }
+
+    /// Wait for results from the next job.
+    ///
+    /// Results don't include cancellations.
+    async fn join_next(&mut self) -> Option<(PathId, JobId, Option<StorageError>)> {
+        while let Some((pathid, result)) = self.join_map.join_next().await {
+            if self.join_map.contains_key(&pathid) {
+                // Task has already been replaced.
+                continue;
+            }
+
+            let Some(jobid) = self.job_map.remove(&pathid) else {
+                continue;
+            };
+
+            if result.as_ref().err().is_some_and(|err| err.is_cancelled()) {
+                // Ignore cancellations
+                continue;
+            }
+
+            let result = result.map_err(|e| e.into()).flatten();
+            return Some((pathid, jobid, result.err()));
+        }
+
+        None
+    }
+}
+
 /// Send [JobLoopEvent::Check] for jobs on the database as well as
 /// jobs in `existing` but not on the database (anymore).
 ///
@@ -419,7 +469,7 @@ enum JobLoopEvent {
 fn scan_jobs(
     db: &Arc<ArenaDatabase>,
     tx: mpsc::Sender<JobLoopEvent>,
-    mut existing: HashSet<PathId>,
+    mut existing: HashMap<PathId, JobId>,
 ) -> Result<(), StorageError> {
     let all_jobs = {
         let txn = db.begin_read()?;
@@ -427,16 +477,23 @@ fn scan_jobs(
         // transaction, as it could lead to deadlocks.
         txn.read_jobs()?.all_jobs().collect::<Result<Vec<_>, _>>()?
     };
-    for pathid in all_jobs {
-        existing.remove(&pathid);
-        if tx.blocking_send(JobLoopEvent::ScheduleJob(pathid)).is_err() {
+    for pathid in &all_jobs {
+        existing.remove(pathid);
+    }
+
+    // These jobs have been deleted.
+    for (pathid, jobid) in existing {
+        if tx
+            .blocking_send(JobLoopEvent::JobCancelled(pathid, jobid))
+            .is_err()
+        {
             // tx was closed. There's nothing to do anymore
             return Ok(());
         };
     }
 
-    // These jobs have been deleted.
-    for pathid in existing {
+    // These pathids need to be checked.
+    for pathid in all_jobs {
         if tx.blocking_send(JobLoopEvent::ScheduleJob(pathid)).is_err() {
             // tx was closed. There's nothing to do anymore
             return Ok(());
