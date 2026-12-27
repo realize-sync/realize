@@ -12,21 +12,34 @@ use realize_types::UnixTime;
 use redb::{ReadableTable, Table};
 use tokio::sync::broadcast;
 
+/// Report notable changes to the job table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum JobEvent {
+    /// A new job was created.
+    Created(PathId),
+
+    /// A job was cancelled, because it's not necessary anymore.
+    ///
+    /// This meanns either that the job finished successfully or that
+    /// something changed on the database to make it unnecessary.
+    Cancelled(PathId, JobId),
+}
+
 pub(crate) struct Jobs {
-    /// Broadcast paths whose job changed.
-    tx: broadcast::Sender<PathId>,
+    tx: broadcast::Sender<JobEvent>,
 }
 
 impl Jobs {
     pub(crate) fn new() -> Self {
-        let (tx, _) = broadcast::channel(32);
+        let (tx, _) = broadcast::channel(1024);
 
         Self { tx }
     }
 
     /// Subscribe to paths whose job changed.
-    #[allow(dead_code)] // work in progress
-    pub(crate) fn subscribe(&self) -> broadcast::Receiver<PathId> {
+    ///
+    /// This reports created or cancelled events.
+    pub(crate) fn subscribe(&self) -> broadcast::Receiver<JobEvent> {
         self.tx.subscribe()
     }
 }
@@ -56,9 +69,9 @@ pub(crate) struct WritableOpenJob<'a> {
     job_table: Table<'a, PathId, Holder<'static, JobTableEntry>>,
     id_table: Table<'a, (), u64>,
 
-    /// Jobs modified in the current instance, to be reported in an
-    /// after_commit.
-    modified: Vec<PathId>,
+    /// Buffer of events to send after the current transaction is
+    /// committed.
+    events: Vec<JobEvent>,
 }
 
 impl<'a> WritableOpenJob<'a> {
@@ -75,21 +88,21 @@ impl<'a> WritableOpenJob<'a> {
             after_commit,
             job_table,
             id_table,
-            modified: vec![],
+            events: vec![],
         }
     }
 }
 
 impl<'a> Drop for WritableOpenJob<'a> {
     fn drop(&mut self) {
-        if self.modified.is_empty() {
+        if self.events.is_empty() {
             return;
         }
-        let modified = std::mem::take(&mut self.modified);
+        let events = std::mem::take(&mut self.events);
         let tx = self.jobs.tx.clone();
         self.after_commit.add(move || {
-            for pathid in modified {
-                let _ = tx.send(pathid);
+            for event in events {
+                let _ = tx.send(event);
             }
         });
     }
@@ -203,20 +216,21 @@ impl<'a> WritableOpenJob<'a> {
             return Ok(false);
         }
 
-        let mut modified = false;
         match job {
             Some(job) => {
-                let id = JobId(self.id_table.get(())?.map(|e| e.value()).unwrap_or(0) + 1);
-                self.id_table.insert((), id.0)?;
+                let jobid = JobId(self.id_table.get(())?.map(|e| e.value()).unwrap_or(0) + 1);
+                self.id_table.insert((), jobid.0)?;
 
-                log::trace!("[{}] Job #{id} for {pathid}: {job:?}", self.tag,);
+                log::trace!("[{}] Job #{jobid} for {pathid}: {job:?}", self.tag,);
                 tree.insert_and_incref(
                     pathid,
                     &mut self.job_table,
                     pathid,
-                    Holder::with_content(JobTableEntry::new(id, job))?,
+                    Holder::with_content(JobTableEntry::new(jobid, job))?,
                 )?;
-                modified = true;
+                self.events.push(JobEvent::Created(pathid));
+
+                Ok(true)
             }
             None => {
                 if let Some(existing) = existing {
@@ -228,18 +242,14 @@ impl<'a> WritableOpenJob<'a> {
                     );
 
                     tree.remove_and_decref(pathid, &mut self.job_table, pathid)?;
-                    modified = true;
+                    self.events.push(JobEvent::Cancelled(pathid, existing.id));
+
+                    Ok(true)
+                } else {
+                    Ok(false)
                 }
             }
         }
-
-        if modified {
-            // Report modification after commit, through broadcast
-            // channel.
-            self.modified.push(pathid);
-        }
-
-        Ok(modified)
     }
 
     /// Mark the the job done.
@@ -582,7 +592,7 @@ mod tests {
             Some(JobTableEntry::new(JobId(1), download_job(&path, VERSION_1)))
         );
 
-        assert_eq!(pathid, rx.recv().await.unwrap());
+        assert_eq!(JobEvent::Created(pathid), rx.recv().await.unwrap());
 
         Ok(())
     }
@@ -926,27 +936,31 @@ mod tests {
 
         txn.commit()?;
 
-        assert_eq!(pathid1, sub.blocking_recv()?);
-        assert_eq!(pathid2, sub.blocking_recv()?);
-        assert_eq!(pathid3, sub.blocking_recv()?);
+        assert_eq!(JobEvent::Created(pathid1), sub.blocking_recv()?);
+        assert_eq!(JobEvent::Created(pathid2), sub.blocking_recv()?);
+        assert_eq!(JobEvent::Created(pathid3), sub.blocking_recv()?);
         assert!(sub.is_empty());
 
         // Deleting a job also broadcasts its pathid.
         let txn = fixture.db.begin_write()?;
+        let jobid1 = txn.read_jobs()?.get_at_pathid(pathid1)?.unwrap().id;
         fixture.delete_file(&txn, &path1)?;
         txn.commit()?;
-        assert_eq!(pathid1, sub.blocking_recv()?);
+        assert_eq!(JobEvent::Cancelled(pathid1, jobid1), sub.blocking_recv()?);
         assert!(sub.is_empty());
 
         // Recreating the same job assigns a new JobId.
         let txn = fixture.db.begin_write()?;
         fixture.create_file(&txn, &path1)?;
         txn.commit()?;
-        assert_eq!(pathid1, sub.blocking_recv()?);
+        assert_eq!(JobEvent::Created(pathid1), sub.blocking_recv()?);
         let txn = fixture.db.begin_read()?;
         assert_eq!(
             txn.read_jobs()?.get(&txn.read_tree()?, &path1)?,
-            Some(JobTableEntry::new(JobId(4), download_job(&path1, VERSION_1)))
+            Some(JobTableEntry::new(
+                JobId(4),
+                download_job(&path1, VERSION_1)
+            ))
         );
 
         Ok(())

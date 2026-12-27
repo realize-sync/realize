@@ -1,6 +1,6 @@
 #![allow(dead_code)] // work in progress
 use crate::arena::db::ArenaDatabase;
-use crate::arena::job::JobReadOperations;
+use crate::arena::job::{JobEvent, JobReadOperations};
 use crate::arena::types::{JobTableEntry, StorageJob};
 use crate::types::PathId;
 use crate::{JobId, JobStatus, StorageError};
@@ -71,7 +71,7 @@ impl NextEngine {
             let db = Arc::clone(&self.db);
             let shutdown = shutdown.clone();
             async move {
-                dirty_loop(db, subscription_rx, tx, shutdown).await;
+                broadcast_loop(db, subscription_rx, tx, shutdown).await;
                 Ok::<(), StorageError>(())
             }
         });
@@ -140,23 +140,12 @@ impl NextEngine {
                             // channel closed. This is a normal end.
                             return Ok(());
                         }
-                        Some(JobLoopEvent::MaybeSchedule(pathid)) => {
-                            let entry = match get_job_entry(&self.db, pathid).await? {
-                                Ok(result) => result,
-                                Err(err) => {
-                                    // Failing to read a specific job is
-                                    // not considered unrecoverable,
-                                    // because it may just affect that one
-                                    // job, but failure to join (above)
-                                    // is, because it's likely to affect
-                                    // all tasks.
-                                    log::error!("[{tag}] Failed to read job for {pathid:?}: {err}");
-
-                                    continue;
-                                }
-                            };
-
-                            self.maybe_schedule(pathid, entry, &mut job_map, &mut join_map)?;
+                        Some(JobLoopEvent::JobCancelled(pathid, jobid)) => {
+                            self.cancel(pathid, Some(jobid), &mut job_map, &mut join_map);
+                        }
+                        Some(JobLoopEvent::ScheduleJob(pathid)) => {
+                            let entry = get_job_entry(&self.db, pathid).await?;
+                            self.schedule(pathid, entry, &mut job_map, &mut join_map)?;
                         }
                         Some(JobLoopEvent::Scan) => {
                             if rescan.is_some() {
@@ -229,9 +218,40 @@ impl NextEngine {
         }
     }
 
-    /// Compare current state of job `entry` against scheduled
-    /// processor and make the necessary changes.
-    fn maybe_schedule(
+    /// Cancel processing for the given job.
+    ///
+    /// If `jobid` is specified, only cance if the job has the
+    /// specified id.
+    fn cancel(
+        self: &Arc<NextEngine>,
+        pathid: PathId,
+        matching: Option<JobId>,
+        job_map: &mut HashMap<PathId, JobId>,
+        join_map: &mut JoinMap<PathId, Result<(), StorageError>>,
+    ) {
+        let jobid = match job_map.get(&pathid) {
+            Some(id) => *id,
+            None => {
+                return;
+            }
+        };
+        if matching.is_some_and(|id| id != jobid) {
+            return;
+        }
+        job_map.remove(&pathid);
+        if join_map.abort(&pathid) {
+            log::debug!(
+                "[{}] Stop abandoned job #{jobid} for {pathid:?}",
+                self.db.tag()
+            );
+        }
+    }
+
+    /// Schedule processor for the given job.
+    ///
+    /// This does nothing if the exact same job is already being processed. Otherwise, it
+    /// cancels or replaces whatever job is running.
+    fn schedule(
         self: &Arc<NextEngine>,
         pathid: PathId,
         entry: Option<JobTableEntry>,
@@ -242,30 +262,32 @@ impl NextEngine {
 
         match entry {
             None => {
-                job_map.remove(&pathid);
-                if join_map.abort(&pathid) {
-                    log::debug!("[{tag}] Cancel job for {pathid:?}")
-                }
+                self.cancel(pathid, None, job_map, join_map);
             }
             Some(entry) => {
-                if entry.failure_count > 0 && entry.backoff.is_none() {
-                    // Job was already abandoned; stop any previous task for this path.
-                    job_map.remove(&pathid);
-                    if join_map.abort(&pathid) {
-                        log::debug!("[{tag}] Stop abandoned job #{} for {pathid:?}", entry.id);
-                    }
-                } else if job_map.get(&pathid).is_none_or(|c| *c != entry.id) {
-                    let replaced = job_map.insert(pathid, entry.id).is_some();
-
-                    log::debug!(
-                        "[{tag}] {} job #{} for {pathid:?}: {:?}",
-                        if replaced { "Replace" } else { "Start" },
-                        entry.id,
-                        entry.job
-                    );
-                    let this = Arc::clone(self);
-                    join_map.spawn(pathid, async move { this.process_job(pathid, entry).await });
+                if job_map.get(&pathid).is_some_and(|c| *c == entry.id) {
+                    // Leave it is place
+                    return Ok(());
                 }
+
+                if entry.failure_count > 0 && entry.backoff.is_none() {
+                    self.cancel(pathid, None, job_map, join_map);
+                    return Ok(());
+                }
+
+                let replaced = job_map.insert(pathid, entry.id).is_some();
+
+                log::debug!(
+                    "[{tag}] {} job #{} for {pathid:?}: {:?}",
+                    if replaced { "Replace" } else { "Start" },
+                    entry.id,
+                    entry.job
+                );
+
+                join_map.spawn(pathid, {
+                    let this = Arc::clone(self);
+                    async move { this.process_job(pathid, entry).await }
+                });
             }
         }
 
@@ -375,8 +397,12 @@ impl NextEngine {
 /// Events sent through the internal mpsc channel.
 #[derive(Debug, PartialEq, Eq)]
 enum JobLoopEvent {
-    /// Check the job for the given pathid and, if necessary, start, restart or stop the corresponding task.
-    MaybeSchedule(PathId),
+    /// Check whether a job is active on the database and start or
+    /// stop the corresponding processor.
+    ScheduleJob(PathId),
+
+    /// A job was cancelled. The job has been removed from the job table.
+    JobCancelled(PathId, JobId),
 
     /// Fetch all jobs from the database and check them all. This is
     /// necessary at startup or if the broadcast channels lags.
@@ -403,10 +429,7 @@ fn scan_jobs(
     };
     for pathid in all_jobs {
         existing.remove(&pathid);
-        if tx
-            .blocking_send(JobLoopEvent::MaybeSchedule(pathid))
-            .is_err()
-        {
+        if tx.blocking_send(JobLoopEvent::ScheduleJob(pathid)).is_err() {
             // tx was closed. There's nothing to do anymore
             return Ok(());
         };
@@ -414,10 +437,7 @@ fn scan_jobs(
 
     // These jobs have been deleted.
     for pathid in existing {
-        if tx
-            .blocking_send(JobLoopEvent::MaybeSchedule(pathid))
-            .is_err()
-        {
+        if tx.blocking_send(JobLoopEvent::ScheduleJob(pathid)).is_err() {
             // tx was closed. There's nothing to do anymore
             return Ok(());
         };
@@ -426,54 +446,54 @@ fn scan_jobs(
     Ok(())
 }
 
-/// Listen to [PathId]s from the broadcast receiver and forwards them
+/// Listen to [JobEvent]s from the broadcast receiver and forwards them
 /// to the internal mpsc channel.
 ///
 /// If a lag is detected in the broadcast receiver, send
 /// [JobLoopEvent::Scan] to catch up on any missed jobs.
-async fn dirty_loop(
+async fn broadcast_loop(
     db: Arc<ArenaDatabase>,
-    mut subscription_rx: broadcast::Receiver<PathId>,
+    mut subscription_rx: broadcast::Receiver<JobEvent>,
     tx: mpsc::Sender<JobLoopEvent>,
     shutdown: CancellationToken,
 ) {
     loop {
-        tokio::select! {
-            _ = shutdown.cancelled() => return,
-            _ = tx.closed() => return,
-            received = subscription_rx.recv() => {
-                match received {
-                    Ok(pathid) => {
-                        if tx.send(JobLoopEvent::MaybeSchedule(pathid)).await.is_err() {
-                            // channel closed. This is a normal end.
-                            return;
-                        }
-                    }
-                    Err(broadcast::error::RecvError::Closed) => {
-                        // channel closed. This is a normal end.
+        tokio::select!(@{
+            start = {
+                tokio::macros::support::thread_rng_n(BRANCHES)
+            };
+            ()
+        }_ = shutdown.cancelled() => return,_ = tx.closed() => return,received = subscription_rx.recv() => {
+            match received {
+                Ok(JobEvent::Created(pathid)) => {
+                    if tx.send(JobLoopEvent::ScheduleJob(pathid)).await.is_err(){
                         return;
                     }
-                    Err(broadcast::error::RecvError::Lagged(_)) => {
-                        log::warn!("[{}] Dirty loop lagged. Rescan required.", db.tag());
-                        if tx.send(JobLoopEvent::Scan).await.is_err() {
-                            // channel closed. This is a normal end.
-                            return;
-                        }
+                }Ok(JobEvent::Cancelled(pathid,jobid)) => {
+                    if tx.send(JobLoopEvent::JobCancelled(pathid,jobid)).await.is_err(){
+                        return;
+                    }
+                }Err(broadcast::error::RecvError::Closed) => {
+                    return;
+                }Err(broadcast::error::RecvError::Lagged(_)) => {
+                    log::warn!("[{}] Dirty loop lagged. Rescan required.",db.tag());
+                    if tx.send(JobLoopEvent::Scan).await.is_err(){
+                        return;
                     }
                 }
             }
-        };
+        });
     }
 }
 
 /// Get a [JobTableEntry] from the database.
-fn get_job_entry(
+async fn get_job_entry(
     db: &Arc<ArenaDatabase>,
     pathid: PathId,
-) -> JoinHandle<Result<Option<JobTableEntry>, StorageError>> {
+) -> Result<Option<JobTableEntry>, StorageError> {
     let db = Arc::clone(&db);
 
-    task::spawn_blocking({
+    Ok(task::spawn_blocking({
         move || -> Result<Option<JobTableEntry>, StorageError> {
             let txn = db.begin_read()?;
             let jobs = txn.read_jobs()?;
@@ -481,6 +501,7 @@ fn get_job_entry(
             jobs.get_at_pathid(pathid)
         }
     })
+    .await??)
 }
 
 /// Remove a completed job from the database.
@@ -1217,12 +1238,12 @@ mod tests {
 
         // Overflow the 2-slot broadcast channel before dirty_loop reads so the
         // first recv() returns RecvError::Lagged, followed by the retained items.
-        broadcast_tx.send(PathId(1))?;
-        broadcast_tx.send(PathId(2))?;
-        broadcast_tx.send(PathId(3))?;
-        broadcast_tx.send(PathId(4))?;
+        broadcast_tx.send(JobEvent::Created(PathId(1)))?;
+        broadcast_tx.send(JobEvent::Created(PathId(2)))?;
+        broadcast_tx.send(JobEvent::Created(PathId(3)))?;
+        broadcast_tx.send(JobEvent::Created(PathId(4)))?;
 
-        let handle = tokio::spawn(dirty_loop(
+        let handle = tokio::spawn(broadcast_loop(
             Arc::clone(&fixture.db),
             broadcast_rx,
             tx,
@@ -1234,11 +1255,11 @@ mod tests {
             time::timeout(TIMEOUT, rx.recv()).await?
         );
         assert_eq!(
-            Some(JobLoopEvent::MaybeSchedule(PathId(3))),
+            Some(JobLoopEvent::ScheduleJob(PathId(3))),
             time::timeout(TIMEOUT, rx.recv()).await?
         );
         assert_eq!(
-            Some(JobLoopEvent::MaybeSchedule(PathId(4))),
+            Some(JobLoopEvent::ScheduleJob(PathId(4))),
             time::timeout(TIMEOUT, rx.recv()).await?
         );
 
@@ -1282,7 +1303,7 @@ mod tests {
         let handle = engine.start_job_loop(tx.clone(), rx);
 
         // Start deleted_path and wait until it fails once and enters its 60s backoff sleep.
-        tx.send(JobLoopEvent::MaybeSchedule(deleted_pathid)).await?;
+        tx.send(JobLoopEvent::ScheduleJob(deleted_pathid)).await?;
         let _ = time::timeout(TIMEOUT, deleted_rx.recv()).await?.unwrap();
         fixture
             .wait_until(|| {
@@ -1314,8 +1335,7 @@ mod tests {
 
         // Recreating deleted_path should run immediately, proving job_map was also cleaned up.
         let recreated_pathid = fixture.create_file(&deleted_path)?;
-        tx.send(JobLoopEvent::MaybeSchedule(recreated_pathid))
-            .await?;
+        tx.send(JobLoopEvent::ScheduleJob(recreated_pathid)).await?;
         let job = time::timeout(TIMEOUT, deleted_rx.recv()).await?.unwrap();
         assert_eq!(download_job(&deleted_path, VERSION_1), job);
         fixture
@@ -1448,7 +1468,7 @@ mod tests {
         let handle = engine.start_job_loop(tx.clone(), rx);
 
         // First attempt (JobId(1)) fails and enters 60s backoff.
-        tx.send(JobLoopEvent::MaybeSchedule(pathid)).await?;
+        tx.send(JobLoopEvent::ScheduleJob(pathid)).await?;
         let _ = time::timeout(TIMEOUT, started_rx.recv()).await?.unwrap();
         fixture
             .wait_until(|| {
@@ -1474,7 +1494,7 @@ mod tests {
         );
 
         // MaybeSchedule sees JobId(3) != JobId(1) and immediately runs the new job.
-        tx.send(JobLoopEvent::MaybeSchedule(pathid)).await?;
+        tx.send(JobLoopEvent::ScheduleJob(pathid)).await?;
         let job = time::timeout(TIMEOUT, started_rx.recv()).await?.unwrap();
         assert_eq!(download_job(&path, VERSION_1), job);
         fixture
