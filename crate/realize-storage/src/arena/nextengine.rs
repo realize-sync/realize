@@ -416,19 +416,21 @@ fn scan_jobs(
     tx: mpsc::Sender<JobLoopEvent>,
     mut existing: HashSet<PathId>,
 ) -> Result<(), StorageError> {
-    {
+    let all_jobs = {
         let txn = db.begin_read()?;
-        for result in txn.read_jobs()?.all_jobs() {
-            let pathid = result?;
-            existing.remove(&pathid);
-            if tx
-                .blocking_send(JobLoopEvent::MaybeSchedule(pathid))
-                .is_err()
-            {
-                // tx was closed. There's nothing to do anymore
-                return Ok(());
-            };
-        }
+        // This code avoids calling blocking_send from within a
+        // transaction, as it could lead to deadlocks.
+        txn.read_jobs()?.all_jobs().collect::<Result<Vec<_>, _>>()?
+    };
+    for pathid in all_jobs {
+        existing.remove(&pathid);
+        if tx
+            .blocking_send(JobLoopEvent::MaybeSchedule(pathid))
+            .is_err()
+        {
+            // tx was closed. There's nothing to do anymore
+            return Ok(());
+        };
     }
 
     // These jobs have been deleted.
