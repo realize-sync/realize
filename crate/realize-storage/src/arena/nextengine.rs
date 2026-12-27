@@ -313,7 +313,7 @@ impl NextEngine {
                 failure_count + 1,
             );
 
-            let result = match AbortOnDropHandle::new(tokio::spawn({
+            let result: Result<JobStatus, StorageError> = AbortOnDropHandle::new(tokio::spawn({
                 let this = Arc::clone(self);
                 let job = job.clone();
                 let db = Arc::clone(&this.db);
@@ -324,61 +324,33 @@ impl NextEngine {
                 }
             }))
             .await
-            {
-                Ok(result) => result,
-                Err(err) if err.is_panic() => Err(err.into()),
-                Err(err) => return Err(err.into()),
-            };
-            match result {
-                Err(err) => {
-                    log::debug!("[{tag}] Attempt #{} for {pathid}: {err}", failure_count + 1);
-                    failure_count += 1;
-                    let backoff =
-                        (self.retry_strategy)(failure_count).map(|d| UnixTime::now().plus(d));
-                    if backoff.is_none() {
-                        log::warn!(
-                            "[{tag}] Abandoning job for {pathid} after {failure_count} failures.",
-                        );
-                    }
-                    retry = backoff.map(RetryJob::After);
+            .map_err(|err| err.into())
+            .flatten();
+            if matches!(&result, Ok(JobStatus::Done)) {
+                log::trace!(
+                    "[{tag}] Attempt #{} for job for {pathid}: success",
+                    failure_count + 1
+                );
+                mark_done(&self.db, pathid, &job).await?;
+                return Ok(());
+            }
+            log::warn!(
+                "[{tag}] Attempt #{} for job for {pathid} failed: {:?}",
+                failure_count + 1,
+                result
+            );
 
-                    let written = mark_failed(&self.db, pathid, &job, backoff).await?;
-                    if !written {
-                        // Job is outdated. Give up. This is a normal end.
-                        return Ok(());
-                    }
-                }
-                Ok(JobStatus::Done) => {
-                    log::trace!(
-                        "[{tag}] Attempt #{} for job for {pathid}: success",
-                        failure_count + 1
-                    );
-                    mark_done(&self.db, pathid, &job).await?;
-                    return Ok(());
-                }
-                Ok(JobStatus::NoPeers) => {
-                    log::trace!(
-                        "[{tag}] Attempt #{} for job for {pathid}: no peers",
-                        failure_count + 1
-                    );
-                    retry = Some(RetryJob::WhenPeerConnects);
-                    let written = mark_missing_peers(&self.db, pathid, &job).await?;
-                    if !written {
-                        // Job is outdated. Give up. This is a normal end.
-                        return Ok(());
-                    }
-                }
-                Ok(JobStatus::Abandoned(reason)) => {
-                    log::trace!(
-                        "[{tag}] Attempt #{} for job for {pathid}: abandoned {job:?} because of {reason}",
-                        failure_count + 1
-                    );
-                    mark_failed(&self.db, pathid, &job, None).await?;
-                    return Ok(());
-                }
-                Ok(JobStatus::Cancelled) => {
-                    return Ok(());
-                }
+            failure_count += 1;
+            let backoff = (self.retry_strategy)(failure_count).map(|d| UnixTime::now().plus(d));
+            if backoff.is_none() {
+                log::warn!("[{tag}] Abandoning job for {pathid} after {failure_count} failures.",);
+            }
+            retry = backoff.map(RetryJob::After);
+
+            let written = mark_failed(&self.db, pathid, &job, backoff).await?;
+            if !written {
+                // Job is outdated. Give up. This is a normal end.
+                return Ok(());
             }
         }
     }
@@ -827,69 +799,29 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn marks_failed_when_job_abandoned() -> anyhow::Result<()> {
-        let fixture = Fixture::setup()?;
-        let path = Path::parse("abandoned.txt")?;
-        let pathid = fixture.create_file(&path)?;
-        let entry = fixture.get_job(pathid)?.unwrap();
-
-        let calls = Arc::new(AtomicUsize::new(0));
-        let engine = NextEngine::new(&fixture.db, always_retry, {
-            let calls = Arc::clone(&calls);
-            move |_, _| {
-                let calls = Arc::clone(&calls);
-                async move {
-                    calls.fetch_add(1, Ordering::SeqCst);
-                    Ok(JobStatus::Abandoned("precondition_failed"))
-                }
-            }
-        });
-
-        engine.process_job(pathid, entry).await?;
-
-        assert_eq!(1, calls.load(Ordering::SeqCst));
-        let entry = fixture.get_job(pathid)?.unwrap();
-        assert_eq!(1, entry.failure_count);
-        // An abandoned job should not be retried, even though the
-        // retry strategy is set to always retry.
-        assert_eq!(None, entry.retry);
-
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn keeps_job_in_db_when_cancelled() -> anyhow::Result<()> {
-        let fixture = Fixture::setup()?;
-        let path = Path::parse("cancelled.txt")?;
-        let pathid = fixture.create_file(&path)?;
-        let entry = fixture.get_job(pathid)?.unwrap();
-
-        let calls = Arc::new(AtomicUsize::new(0));
-        let engine = NextEngine::new(&fixture.db, never_retry, {
-            let calls = Arc::clone(&calls);
-            move |_, _| {
-                let calls = Arc::clone(&calls);
-                async move {
-                    calls.fetch_add(1, Ordering::SeqCst);
-                    Ok(JobStatus::Cancelled)
-                }
-            }
-        });
-
-        engine.process_job(pathid, entry).await?;
-
-        assert_eq!(1, calls.load(Ordering::SeqCst));
-        assert_eq!(
-            Some(JobTableEntry::new(download_job(&path, VERSION_1))),
-            fixture.get_job(pathid)?
-        );
-
-        Ok(())
+    #[tokio::test(start_paused = true)]
+    async fn retries_failed_job_until_success() -> anyhow::Result<()> {
+        retry_until_success(|| Err(StorageError::Unavailable)).await
     }
 
     #[tokio::test(start_paused = true)]
-    async fn retries_failed_job_until_success() -> anyhow::Result<()> {
+    async fn retries_jobstatus_abandoned_until_success() -> anyhow::Result<()> {
+        retry_until_success(|| Ok(JobStatus::Abandoned("cause"))).await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retries_jobstatus_cancelled_until_success() -> anyhow::Result<()> {
+        retry_until_success(|| Ok(JobStatus::Cancelled)).await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retries_jobstatus_nopeers_until_success() -> anyhow::Result<()> {
+        retry_until_success(|| Ok(JobStatus::NoPeers)).await
+    }
+
+    async fn retry_until_success(
+        create_err: impl Fn() -> Result<JobStatus, StorageError> + Sync + Send + Clone + 'static,
+    ) -> anyhow::Result<()> {
         let fixture = Fixture::setup()?;
         let path = Path::parse("flaky.txt")?;
         let pathid = fixture.create_file(&path)?;
@@ -908,12 +840,14 @@ mod tests {
             },
             {
                 let attempts = Arc::clone(&attempts);
+                let create_err = create_err.clone();
                 move |_, _| {
                     let attempts = Arc::clone(&attempts);
+                    let create_err = create_err.clone();
                     async move {
                         let n = attempts.fetch_add(1, Ordering::SeqCst) + 1;
                         if n < 3 {
-                            Err(StorageError::Unavailable)
+                            create_err()
                         } else {
                             Ok(JobStatus::Done)
                         }
@@ -1070,50 +1004,6 @@ mod tests {
             .await?;
 
         handle.stop().await?;
-
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn retries_after_no_peers() -> anyhow::Result<()> {
-        let fixture = Fixture::setup()?;
-        let path = Path::parse("remote_only.txt")?;
-        let pathid = fixture.create_file(&path)?;
-        let entry = fixture.get_job(pathid)?.unwrap();
-
-        let attempts = Arc::new(AtomicUsize::new(0));
-        let observed_retry = Arc::new(Mutex::new(None));
-        let engine = NextEngine::new(&fixture.db, never_retry, {
-            let attempts = Arc::clone(&attempts);
-            let observed_retry = Arc::clone(&observed_retry);
-            move |db, _| {
-                let attempts = Arc::clone(&attempts);
-                let observed_retry = Arc::clone(&observed_retry);
-                async move {
-                    let n = attempts.fetch_add(1, Ordering::SeqCst) + 1;
-                    if n == 1 {
-                        Ok(JobStatus::NoPeers)
-                    } else {
-                        let entry = get_job_entry(&db, pathid).await.unwrap().unwrap();
-                        *observed_retry.lock().unwrap() = entry;
-                        Ok(JobStatus::Done)
-                    }
-                }
-            }
-        });
-
-        engine.process_job(pathid, entry).await?;
-
-        assert_eq!(None, fixture.get_job(pathid)?);
-        assert_eq!(2, attempts.load(Ordering::SeqCst));
-        assert_eq!(
-            Some(JobTableEntry {
-                job: download_job(&path, VERSION_1),
-                failure_count: 0,
-                retry: Some(RetryJob::WhenPeerConnects),
-            }),
-            *observed_retry.lock().unwrap()
-        );
 
         Ok(())
     }
