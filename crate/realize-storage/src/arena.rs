@@ -19,6 +19,7 @@ mod history;
 pub mod index;
 mod job;
 pub mod mark;
+mod nextengine;
 pub mod notifier;
 mod peer;
 mod processor;

@@ -1,4 +1,3 @@
-#![allow(dead_code)] // work in progress
 use crate::arena::blob::BlobReadOperations;
 use crate::arena::cache::CacheReadOperations;
 use crate::arena::db::{AfterCommit, Tag};
@@ -26,6 +25,7 @@ impl Jobs {
     }
 
     /// Subscribe to paths whose job changed.
+    #[allow(dead_code)] // work in progress
     pub(crate) fn subscribe(&self) -> broadcast::Receiver<PathId> {
         self.tx.subscribe()
     }
@@ -94,6 +94,7 @@ impl<'a> Drop for WritableOpenJob<'a> {
 
 /// Read-only operation for jobs on the database.
 pub(crate) trait JobReadOperations {
+    #[allow(dead_code)] // work in progress
     fn get_at_pathid(&self, pathid: PathId) -> Result<Option<JobTableEntry>, StorageError>;
 
     /// Return the pathid of all existing jobs
@@ -124,6 +125,7 @@ impl<'a> JobReadOperations for WritableOpenJob<'a> {
 }
 
 /// Extend [JobReadOperations] with convenience functions.
+#[allow(dead_code)] // work in progress
 pub(crate) trait JobExt {
     fn get<'l, L: Into<TreeLoc<'l>>>(
         &self,
@@ -160,6 +162,20 @@ impl<'a> WritableOpenJob<'a> {
     ) -> Result<bool, StorageError> {
         let job = engine::build_job(tree, cache, blobs, marks, pathid)?;
 
+        self.insert_or_delete(tree, pathid, job)
+    }
+
+    /// Create a job for the given `pathid` (test-only).
+    ///
+    /// Does nothing if an entry with the same job already exists.
+    /// Return true if an entry was inserted.
+    #[cfg(test)]
+    pub(crate) fn setup_job(
+        &mut self,
+        tree: &mut WritableOpenTree,
+        pathid: PathId,
+        job: Option<StorageJob>,
+    ) -> Result<bool, StorageError> {
         self.insert_or_delete(tree, pathid, job)
     }
 
