@@ -3,7 +3,7 @@ use crate::arena::db::ArenaDatabase;
 use crate::arena::job::JobReadOperations;
 use crate::arena::types::{JobTableEntry, StorageJob};
 use crate::types::PathId;
-use crate::{JobStatus, RetryJob, StorageError};
+use crate::{JobId, JobStatus, StorageError};
 use futures::future::BoxFuture;
 use realize_types::UnixTime;
 use std::collections::{HashMap, HashSet};
@@ -123,7 +123,7 @@ impl NextEngine {
         shutdown: CancellationToken,
     ) -> Result<(), StorageError> {
         let tag = self.db.tag();
-        let mut job_map: HashMap<PathId, StorageJob> = HashMap::new();
+        let mut job_map: HashMap<PathId, JobId> = HashMap::new();
         let mut join_map: JoinMap<PathId, Result<(), StorageError>> = JoinMap::new();
         let mut rescan = None;
         let mut rescan_needed = false;
@@ -235,7 +235,7 @@ impl NextEngine {
         self: &Arc<NextEngine>,
         pathid: PathId,
         entry: Option<JobTableEntry>,
-        job_map: &mut HashMap<PathId, StorageJob>,
+        job_map: &mut HashMap<PathId, JobId>,
         join_map: &mut JoinMap<PathId, Result<(), StorageError>>,
     ) -> Result<(), StorageError> {
         let tag = self.db.tag();
@@ -248,18 +248,19 @@ impl NextEngine {
                 }
             }
             Some(entry) => {
-                if entry.failure_count > 0 && entry.retry.is_none() {
+                if entry.failure_count > 0 && entry.backoff.is_none() {
                     // Job was already abandoned; stop any previous task for this path.
                     job_map.remove(&pathid);
                     if join_map.abort(&pathid) {
-                        log::debug!("[{tag}] Stop abandoned job for {pathid:?}");
+                        log::debug!("[{tag}] Stop abandoned job #{} for {pathid:?}", entry.id);
                     }
-                } else if job_map.get(&pathid).is_none_or(|c| *c != entry.job) {
-                    let replaced = job_map.insert(pathid, entry.job.clone()).is_some();
+                } else if job_map.get(&pathid).is_none_or(|c| *c != entry.id) {
+                    let replaced = job_map.insert(pathid, entry.id).is_some();
 
                     log::debug!(
-                        "[{tag}] {} job for {pathid:?}: {:?}",
+                        "[{tag}] {} job #{} for {pathid:?}: {:?}",
                         if replaced { "Replace" } else { "Start" },
+                        entry.id,
                         entry.job
                     );
                     let this = Arc::clone(self);
@@ -284,24 +285,22 @@ impl NextEngine {
     ) -> Result<(), StorageError> {
         let tag = self.db.tag();
         let JobTableEntry {
-            mut failure_count,
-            mut retry,
+            id: jobid,
             job,
+            mut failure_count,
+            mut backoff,
         } = entry;
 
         loop {
             if failure_count > 0 {
-                match &retry {
+                match &backoff {
                     None => {
                         // This job was abandoned; there's nothing more to do
                         return Ok(());
                     }
-                    // Retry immediately. It's up to the processor to wait for the peer to reconnect.
-                    // TODO: remove; it doesn't belong in the storage crate
-                    Some(RetryJob::WhenPeerConnects) => {}
-                    Some(RetryJob::After(backoff)) => {
+                    Some(backoff) => {
                         log::debug!(
-                            "[{tag}] Attempt #{} for job for {pathid}: wait until {backoff:?}",
+                            "[{tag}] Job #{jobid} for {pathid}, attempt #{} : wait until {backoff:?}",
                             failure_count + 1
                         );
                         time::sleep(backoff.duration_since(UnixTime::now())).await;
@@ -309,7 +308,7 @@ impl NextEngine {
                 }
             }
             log::trace!(
-                "[{tag}] Attempt #{} for job for {pathid}: run {job:?}",
+                "[{tag}] Job #{jobid} for {pathid}, attempt #{}: run {job:?}",
                 failure_count + 1,
             );
 
@@ -328,26 +327,27 @@ impl NextEngine {
             .flatten();
             if matches!(&result, Ok(JobStatus::Done)) {
                 log::trace!(
-                    "[{tag}] Attempt #{} for job for {pathid}: success",
+                    "[{tag}] Job #{jobid} for {pathid}, attempt #{} succeeded",
                     failure_count + 1
                 );
-                mark_done(&self.db, pathid, &job).await?;
+                mark_done(&self.db, pathid, jobid).await?;
                 return Ok(());
             }
             log::warn!(
-                "[{tag}] Attempt #{} for job for {pathid} failed: {:?}",
+                "[{tag}] Job #{jobid} for {pathid}, attempt #{} failed: {:?}",
                 failure_count + 1,
                 result
             );
 
             failure_count += 1;
-            let backoff = (self.retry_strategy)(failure_count).map(|d| UnixTime::now().plus(d));
+            backoff = (self.retry_strategy)(failure_count).map(|d| UnixTime::now().plus(d));
             if backoff.is_none() {
-                log::warn!("[{tag}] Abandoning job for {pathid} after {failure_count} failures.",);
+                log::warn!(
+                    "[{tag}] Job #{jobid} for {pathid} abandoned after {failure_count} failures.",
+                );
             }
-            retry = backoff.map(RetryJob::After);
 
-            let written = mark_failed(&self.db, pathid, &job, backoff).await?;
+            let written = mark_failed(&self.db, pathid, jobid, backoff).await?;
             if !written {
                 // Job is outdated. Give up. This is a normal end.
                 return Ok(());
@@ -487,14 +487,13 @@ fn get_job_entry(
 async fn mark_done(
     db: &Arc<ArenaDatabase>,
     pathid: PathId,
-    job: &StorageJob,
+    jobid: JobId,
 ) -> Result<(), StorageError> {
     let db = Arc::clone(db);
-    let job = job.clone();
     task::spawn_blocking(move || -> Result<(), StorageError> {
         let txn = db.begin_write()?;
         txn.write_jobs()?
-            .mark_done(&mut txn.write_tree()?, pathid, &job)?;
+            .mark_done(&mut txn.write_tree()?, pathid, jobid)?;
         txn.commit()?;
 
         Ok(())
@@ -504,49 +503,25 @@ async fn mark_done(
     Ok(())
 }
 
-/// Mark a job as failed because of missing peers in the database.
-///
-/// If the job doesn't match `job anymore, the attempted job is
-/// outdated, so do nothing and return false.
-async fn mark_missing_peers(
-    db: &Arc<ArenaDatabase>,
-    pathid: PathId,
-    job: &StorageJob,
-) -> Result<bool, StorageError> {
-    let db = Arc::clone(&db);
-    let job = job.clone();
-    let written = task::spawn_blocking(move || -> Result<bool, StorageError> {
-        let txn = db.begin_write()?;
-        let written = txn.write_jobs()?.mark_missing_peers(pathid, &job)?;
-        txn.commit()?;
-
-        Ok(written)
-    })
-    .await??;
-
-    Ok(written)
-}
-
 /// Mark a job as failed.
 ///
 /// If `backoff` is not None, the failure can be retried after that
 /// time. If it is none, the failure is not retryable.
 ///
-/// If the job doesn't match `job anymore, the attempted job is
+/// If the job doesn't match `jobid` anymore, the attempted job is
 /// outdated, so do nothing and return false.
 async fn mark_failed(
     db: &Arc<ArenaDatabase>,
     pathid: PathId,
-    job: &StorageJob,
+    jobid: JobId,
     backoff: Option<UnixTime>,
 ) -> Result<bool, StorageError> {
     let db = Arc::clone(&db);
-    let job = job.clone();
     let written = task::spawn_blocking(move || -> Result<bool, StorageError> {
         let txn = db.begin_write()?;
         let written = txn
             .write_jobs()?
-            .mark_failed(pathid, &job, backoff.as_ref())?;
+            .mark_failed(pathid, jobid, backoff.as_ref())?;
         txn.commit()?;
 
         Ok(written)
@@ -899,9 +874,10 @@ mod tests {
         assert_eq!(3, attempts.load(Ordering::SeqCst));
         assert_eq!(
             Some(JobTableEntry {
+                id: JobId(1),
                 job: download_job(&path, VERSION_1),
                 failure_count: 3,
-                retry: None,
+                backoff: None,
             }),
             fixture.get_job(pathid)?
         );
@@ -918,13 +894,7 @@ mod tests {
         let active_pathid = fixture.create_file(&active_path)?;
 
         // Mark abandoned_path as abandoned before starting the engine.
-        mark_failed(
-            &fixture.db,
-            abandoned_pathid,
-            &download_job(&abandoned_path, VERSION_1),
-            None,
-        )
-        .await?;
+        mark_failed(&fixture.db, abandoned_pathid, JobId(1), None).await?;
 
         let seen = Arc::new(Mutex::new(Vec::new()));
         let handle = NextEngine::new(&fixture.db, never_retry, {
@@ -950,9 +920,10 @@ mod tests {
         );
         assert_eq!(
             Some(JobTableEntry {
+                id: JobId(1),
                 job: download_job(&abandoned_path, VERSION_1),
                 failure_count: 1,
-                retry: None,
+                backoff: None,
             }),
             fixture.get_job(abandoned_pathid)?
         );
@@ -969,13 +940,7 @@ mod tests {
         let pathid = fixture.create_file(&path)?;
 
         let backoff = UnixTime::now().plus(Duration::from_secs(60));
-        mark_failed(
-            &fixture.db,
-            pathid,
-            &download_job(&path, VERSION_1),
-            Some(backoff),
-        )
-        .await?;
+        mark_failed(&fixture.db, pathid, JobId(1), Some(backoff)).await?;
 
         let started = Instant::now();
         let (tx, mut rx) = mpsc::unbounded_channel();
@@ -1038,7 +1003,7 @@ mod tests {
                     fixture.get_job(pathid)?,
                     Some(JobTableEntry {
                         failure_count: 1,
-                        retry: Some(RetryJob::After(_)),
+                        backoff: Some(_),
                         ..
                     })
                 ))
@@ -1236,7 +1201,7 @@ mod tests {
         time::timeout(TIMEOUT, handle).await???;
         assert_eq!(1, attempts.load(Ordering::SeqCst));
         assert_eq!(
-            Some(JobTableEntry::new(download_job(&path, VERSION_2))),
+            Some(JobTableEntry::new(JobId(2), download_job(&path, VERSION_2))),
             fixture.get_job(pathid)?
         );
 
@@ -1393,7 +1358,7 @@ mod tests {
                         fixture.get_job(panic_pathid)?,
                         Some(JobTableEntry {
                             failure_count: 1,
-                            retry: None,
+                            backoff: None,
                             ..
                         })
                     ))
@@ -1402,9 +1367,10 @@ mod tests {
 
         assert_eq!(
             Some(JobTableEntry {
+                id: JobId(1),
                 job: download_job(&panic_path, VERSION_1),
                 failure_count: 1,
-                retry: None,
+                backoff: None,
             }),
             fixture.get_job(panic_pathid)?
         );
@@ -1454,6 +1420,68 @@ mod tests {
         assert_eq!(None, fixture.get_job(pathid)?);
         assert_eq!(3, attempts.load(Ordering::SeqCst));
         assert_eq!(vec![1, 2], *seen_counts.lock().unwrap());
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn replaces_same_job_when_recreated_with_new_job_id() -> anyhow::Result<()> {
+        let fixture = Fixture::setup()?;
+        let path = Path::parse("recreated.txt")?;
+        let pathid = fixture.create_file(&path)?;
+
+        let (tx, rx) = mpsc::channel(16);
+        let fail_first = Arc::new(AtomicBool::new(true));
+        let (started_tx, mut started_rx) = mpsc::unbounded_channel();
+        let engine = NextEngine::new(&fixture.db, always_retry, move |_, job| {
+            let fail_first = Arc::clone(&fail_first);
+            let started_tx = started_tx.clone();
+            async move {
+                let _ = started_tx.send(job);
+                if fail_first.swap(false, Ordering::SeqCst) {
+                    Err(StorageError::Unavailable)
+                } else {
+                    Ok(JobStatus::Done)
+                }
+            }
+        });
+        let handle = engine.start_job_loop(tx.clone(), rx);
+
+        // First attempt (JobId(1)) fails and enters 60s backoff.
+        tx.send(JobLoopEvent::MaybeSchedule(pathid)).await?;
+        let _ = time::timeout(TIMEOUT, started_rx.recv()).await?.unwrap();
+        fixture
+            .wait_until(|| {
+                Ok(matches!(
+                    fixture.get_job(pathid)?,
+                    Some(JobTableEntry {
+                        id: JobId(1),
+                        failure_count: 1,
+                        backoff: Some(_),
+                        ..
+                    })
+                ))
+            })
+            .await?;
+
+        // Transition VERSION_1 -> VERSION_2 -> VERSION_1 before notifying job_loop,
+        // so job_loop sees the identical StorageJob at the same PathId with a new JobId.
+        assert_eq!(pathid, fixture.update_file(&path)?);
+        assert_eq!(pathid, fixture.create_file(&path)?);
+        assert_eq!(
+            Some(JobTableEntry::new(JobId(3), download_job(&path, VERSION_1))),
+            fixture.get_job(pathid)?
+        );
+
+        // MaybeSchedule sees JobId(3) != JobId(1) and immediately runs the new job.
+        tx.send(JobLoopEvent::MaybeSchedule(pathid)).await?;
+        let job = time::timeout(TIMEOUT, started_rx.recv()).await?.unwrap();
+        assert_eq!(download_job(&path, VERSION_1), job);
+        fixture
+            .wait_until(|| Ok(fixture.get_job(pathid)?.is_none()))
+            .await?;
+
+        handle.stop().await?;
 
         Ok(())
     }

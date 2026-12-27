@@ -1,7 +1,7 @@
-use crate::StorageError;
 use crate::config::{BytesOrPercent, DiskUsageConfig};
 use crate::types::PathId;
 use crate::utils::holder::{ByteConversionError, ByteConvertible, NamedType};
+use crate::{JobId, StorageError};
 use capnp::message::ReaderOptions;
 use capnp::serialize_packed;
 use realize_types::{self, Arena, ByteRanges, Hash, Path, Peer, UnixTime};
@@ -699,20 +699,23 @@ impl StorageJob {
 #[allow(dead_code)] // Not used yet
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub(crate) struct JobTableEntry {
+    /// Unique identifier for the job
+    pub id: JobId,
     /// The job to execute.
     pub job: StorageJob,
     /// Number of times the job failed.
     pub failure_count: u32,
-    /// Retry information if the job failed or is waiting for peers.
-    pub retry: Option<RetryJob>,
+    /// Don't retry until that time.
+    pub backoff: Option<UnixTime>,
 }
 
 impl JobTableEntry {
-    pub(crate) fn new(job: StorageJob) -> Self {
+    pub(crate) fn new(id: JobId, job: StorageJob) -> Self {
         Self {
+            id,
             job,
             failure_count: 0,
-            retry: None,
+            backoff: None,
         }
     }
 }
@@ -730,20 +733,16 @@ impl ByteConvertible<JobTableEntry> for JobTableEntry {
             message_reader.get_root::<engine_capnp::job_table_entry::Reader>()?;
 
         let job = parse_storage_job(msg.get_job()?)?;
-        let retry = match msg.get_retry().which()? {
-            engine_capnp::job_table_entry::retry::None(()) => None,
-            engine_capnp::job_table_entry::retry::After(after_time) => {
-                Some(RetryJob::After(UnixTime::from_secs(after_time)))
-            }
-            engine_capnp::job_table_entry::retry::WhenPeerConnects(()) => {
-                Some(RetryJob::WhenPeerConnects)
-            }
-        };
-
+        let backoff = msg.get_backoff();
         Ok(JobTableEntry {
+            id: JobId(msg.get_id()),
             job,
             failure_count: msg.get_failure_count(),
-            retry,
+            backoff: if backoff == 0 {
+                None
+            } else {
+                Some(UnixTime::from_secs(backoff))
+            },
         })
     }
 
@@ -752,19 +751,11 @@ impl ByteConvertible<JobTableEntry> for JobTableEntry {
         let mut builder: engine_capnp::job_table_entry::Builder =
             message.init_root::<engine_capnp::job_table_entry::Builder>();
 
+        builder.set_id(self.id.0);
         fill_storage_job(builder.reborrow().init_job(), &self.job);
         builder.set_failure_count(self.failure_count);
-
-        match &self.retry {
-            None => {
-                builder.get_retry().set_none(());
-            }
-            Some(RetryJob::After(time)) => {
-                builder.get_retry().set_after(time.as_secs());
-            }
-            Some(RetryJob::WhenPeerConnects) => {
-                builder.get_retry().set_when_peer_connects(());
-            }
+        if let Some(t) = self.backoff {
+            builder.set_backoff(t.as_secs());
         }
 
         let mut buffer: Vec<u8> = Vec::new();
@@ -2252,12 +2243,13 @@ mod tests {
     #[test]
     fn convert_job_table_entry_external_download() -> anyhow::Result<()> {
         let entry = JobTableEntry {
+            id: JobId(24),
             job: StorageJob::External(Job::Download(
                 realize_types::Path::parse("foo/bar.txt")?,
                 Hash([0xab; 32]),
             )),
             failure_count: 0,
-            retry: None,
+            backoff: None,
         };
 
         assert_eq!(
@@ -2269,33 +2261,15 @@ mod tests {
     }
 
     #[test]
-    fn convert_job_table_entry_unrealize_retry_after() -> anyhow::Result<()> {
+    fn convert_job_table_entry_unrealize_retry() -> anyhow::Result<()> {
         let entry = JobTableEntry {
+            id: JobId(25),
             job: StorageJob::Unrealize {
                 pathid: PathId(7),
                 indexed_hash: Hash([0x12; 32]),
             },
             failure_count: 2,
-            retry: Some(RetryJob::After(UnixTime::from_secs(1234567890))),
-        };
-
-        assert_eq!(
-            entry,
-            JobTableEntry::from_bytes(entry.to_bytes()?.as_slice())?
-        );
-
-        Ok(())
-    }
-
-    #[test]
-    fn convert_job_table_entry_realize_retry_when_peer_connects() -> anyhow::Result<()> {
-        let entry = JobTableEntry {
-            job: StorageJob::Realize {
-                pathid: PathId(99),
-                hash: Hash([0x34; 32]),
-            },
-            failure_count: 1,
-            retry: Some(RetryJob::WhenPeerConnects),
+            backoff: Some(UnixTime::from_secs(1234567890)),
         };
 
         assert_eq!(
@@ -2309,9 +2283,10 @@ mod tests {
     #[test]
     fn convert_job_table_entry_blob_protection() -> anyhow::Result<()> {
         let protect = JobTableEntry {
+            id: JobId(2),
             job: StorageJob::ProtectBlob(PathId(55)),
             failure_count: 0,
-            retry: None,
+            backoff: None,
         };
         assert_eq!(
             protect,
@@ -2319,9 +2294,10 @@ mod tests {
         );
 
         let unprotect = JobTableEntry {
+            id: JobId(3),
             job: StorageJob::UnprotectBlob(PathId(56)),
             failure_count: 4,
-            retry: Some(RetryJob::After(UnixTime::from_secs(987654321))),
+            backoff: Some(UnixTime::from_secs(987654321)),
         };
         assert_eq!(
             unprotect,

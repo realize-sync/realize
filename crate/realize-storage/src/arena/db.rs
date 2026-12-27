@@ -164,6 +164,11 @@ const FAILED_JOB_TABLE: TableDefinition<u64, Holder<FailedJobTableEntry>> =
 /// Value: JobTableEntry
 const JOB_TABLE: TableDefinition<PathId, Holder<JobTableEntry>> = TableDefinition::new("job");
 
+/// Counter for JOB_TABLE.
+///
+/// This is incremented every time a new job is created and stored in [JobTableEntry].
+const LAST_JOB_ID_TABLE: TableDefinition<(), u64> = TableDefinition::new("last_job_id");
+
 /// Maps partial inode value to [PartialPathId].
 ///
 /// In most cases, pathids are converted to inodes directly. In some cases, however
@@ -286,6 +291,7 @@ impl ArenaDatabase {
             txn.open_table(DIRTY_COUNTER_TABLE)?;
             txn.open_table(FAILED_JOB_TABLE)?;
             txn.open_table(JOB_TABLE)?;
+            txn.open_table(LAST_JOB_ID_TABLE)?;
             txn.open_table(PATHID_TO_INODE_TABLE)?;
             txn.open_table(INODE_TO_PATHID_TABLE)?;
 
@@ -718,6 +724,7 @@ impl<'db> ArenaWriteTransaction<'db> {
             self.inner
                 .open_table(JOB_TABLE)
                 .map_err(|e| StorageError::open_table(e, Location::caller()))?,
+            self.inner.open_table(LAST_JOB_ID_TABLE)?,
         ))
     }
 

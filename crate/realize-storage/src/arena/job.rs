@@ -7,7 +7,7 @@ use crate::arena::tree::{TreeExt, TreeReadOperations, WritableOpenTree};
 use crate::arena::types::{JobTableEntry, StorageJob};
 use crate::types::PathId;
 use crate::utils::holder::Holder;
-use crate::{RetryJob, StorageError};
+use crate::{JobId, StorageError};
 use realize_types::UnixTime;
 use redb::{ReadableTable, Table};
 use tokio::sync::broadcast;
@@ -54,6 +54,7 @@ pub(crate) struct WritableOpenJob<'a> {
     jobs: &'a Jobs,
     after_commit: &'a AfterCommit,
     job_table: Table<'a, PathId, Holder<'static, JobTableEntry>>,
+    id_table: Table<'a, (), u64>,
 
     /// Jobs modified in the current instance, to be reported in an
     /// after_commit.
@@ -66,12 +67,14 @@ impl<'a> WritableOpenJob<'a> {
         jobs: &'a Jobs,
         after_commit: &'a AfterCommit,
         job_table: Table<'a, PathId, Holder<JobTableEntry>>,
+        id_table: Table<'a, (), u64>,
     ) -> Self {
         Self {
             tag,
             jobs,
             after_commit,
             job_table,
+            id_table,
             modified: vec![],
         }
     }
@@ -190,43 +193,53 @@ impl<'a> WritableOpenJob<'a> {
         pathid: PathId,
         job: Option<StorageJob>,
     ) -> Result<bool, StorageError> {
-        let current_job = match self.job_table.get(pathid)? {
-            None => None,
-            Some(guard) => Some(guard.value().parse()?.job),
+        let existing = self.get_at_pathid(pathid)?;
+        let same_job = match (&job, existing.as_ref().map(|e| &e.job)) {
+            (None, None) => true,
+            (Some(goal), Some(current)) => *goal == *current,
+            _ => false,
         };
-        if job == current_job {
+        if same_job {
             return Ok(false);
         }
 
+        let mut modified = false;
         match job {
             Some(job) => {
-                log::trace!(
-                    "[{}] Job {} for {pathid}: {job:?}",
-                    self.tag,
-                    if current_job.is_some() {
-                        "modified"
-                    } else {
-                        "added"
-                    }
-                );
+                let id = JobId(self.id_table.get(())?.map(|e| e.value()).unwrap_or(0) + 1);
+                self.id_table.insert((), id.0)?;
+
+                log::trace!("[{}] Job #{id} for {pathid}: {job:?}", self.tag,);
                 tree.insert_and_incref(
                     pathid,
                     &mut self.job_table,
                     pathid,
-                    Holder::with_content(JobTableEntry::new(job))?,
+                    Holder::with_content(JobTableEntry::new(id, job))?,
                 )?;
+                modified = true;
             }
             None => {
-                log::trace!("[{}] Job cancelled for {pathid}: {job:?}", self.tag,);
+                if let Some(existing) = existing {
+                    log::trace!(
+                        "[{}] Job #{} cancelled for {pathid}: {:?}",
+                        self.tag,
+                        existing.id,
+                        existing.job
+                    );
 
-                tree.remove_and_decref(pathid, &mut self.job_table, pathid)?;
+                    tree.remove_and_decref(pathid, &mut self.job_table, pathid)?;
+                    modified = true;
+                }
             }
         }
-        // Report modification after commit, through broadcast
-        // channel.
-        self.modified.push(pathid);
 
-        Ok(true)
+        if modified {
+            // Report modification after commit, through broadcast
+            // channel.
+            self.modified.push(pathid);
+        }
+
+        Ok(modified)
     }
 
     /// Mark the the job done.
@@ -236,11 +249,12 @@ impl<'a> WritableOpenJob<'a> {
         &mut self,
         tree: &mut WritableOpenTree,
         pathid: PathId,
-        job: &StorageJob,
+        jobid: JobId,
     ) -> Result<bool, StorageError> {
         if let Some(entry) = self.get_at_pathid(pathid)?
-            && entry.job == *job
+            && entry.id == jobid
         {
+            log::trace!("[{}] Job #{jobid} for {pathid} is done", self.tag);
             tree.remove_and_decref(pathid, &mut self.job_table, pathid)?;
 
             Ok(true)
@@ -259,61 +273,31 @@ impl<'a> WritableOpenJob<'a> {
     pub(crate) fn mark_failed(
         &mut self,
         pathid: PathId,
-        job: &StorageJob,
-        backoff_until: Option<&UnixTime>,
+        jobid: JobId,
+        backoff: Option<&UnixTime>,
     ) -> Result<bool, StorageError> {
         if let Some(mut entry) = self.get_at_pathid(pathid)?
-            && entry.job == *job
+            && entry.id == jobid
         {
             entry.failure_count += 1;
-
-            match backoff_until {
+            entry.backoff = backoff.copied();
+            match backoff {
                 None => {
                     log::warn!(
-                        "[{}] Job abandoned after try #{} tries for {pathid}: {job:?}",
+                        "[{}] Job #{jobid} for {pathid} abandoned after try #{}",
                         self.tag,
                         entry.failure_count,
                     );
-                    entry.retry = None;
                 }
                 Some(backoff_until) => {
                     log::warn!(
-                        "[{}] Job retry #{} scheduled for {:?} for {pathid}: {job:?}",
+                        "[{}] Job #{jobid} for {pathid} try #{} to be scheduled after {:?}",
                         self.tag,
                         entry.failure_count,
                         backoff_until,
                     );
-
-                    entry.retry = Some(RetryJob::After(*backoff_until));
                 }
             }
-            self.job_table
-                .insert(pathid, Holder::with_content(entry)?)?;
-
-            Ok(true)
-        } else {
-            Ok(false)
-        }
-    }
-
-    /// Mark the job as having failed because of connection issues.
-    ///
-    /// Return true if there was a matching job that was updated or
-    /// removed.
-    pub(crate) fn mark_missing_peers(
-        &mut self,
-        pathid: PathId,
-        job: &StorageJob,
-    ) -> Result<bool, StorageError> {
-        if let Some(mut entry) = self.get_at_pathid(pathid)?
-            && entry.job == *job
-        {
-            entry.retry = Some(RetryJob::WhenPeerConnects);
-
-            log::warn!(
-                "[{}] Job retry after reconnect for {pathid}: {job:?}",
-                self.tag,
-            );
             self.job_table
                 .insert(pathid, Holder::with_content(entry)?)?;
 
@@ -506,7 +490,7 @@ mod tests {
         let jobs = txn.read_jobs()?;
         assert_eq!(
             jobs.get(&txn.read_tree()?, &path)?,
-            Some(JobTableEntry::new(download_job(&path, VERSION_1))),
+            Some(JobTableEntry::new(JobId(1), download_job(&path, VERSION_1))),
         );
 
         Ok(())
@@ -567,12 +551,12 @@ mod tests {
         let txn = fixture.db.begin_write()?;
         fixture.update_file(&txn, &path)?;
 
-        // The file has been deleted, so the job should be deleted as well.
+        // The file has been updated, so the job should be updated with a new JobId.
         assert_eq!(true, fixture.call_setup(&txn, &path)?);
         let jobs = txn.read_jobs()?;
         assert_eq!(
             jobs.get(&txn.read_tree()?, &path)?,
-            Some(JobTableEntry::new(download_job(&path, VERSION_2))),
+            Some(JobTableEntry::new(JobId(2), download_job(&path, VERSION_2))),
         );
 
         Ok(())
@@ -595,7 +579,7 @@ mod tests {
         let jobs = txn.read_jobs()?;
         assert_eq!(
             jobs.get(&txn.read_tree()?, &path)?,
-            Some(JobTableEntry::new(download_job(&path, VERSION_1)))
+            Some(JobTableEntry::new(JobId(1), download_job(&path, VERSION_1)))
         );
 
         assert_eq!(pathid, rx.recv().await.unwrap());
@@ -672,16 +656,15 @@ mod tests {
         let path = some_path();
         let pathid = fixture.create_file(&txn, &path)?;
         fixture.call_setup(&txn, &path)?;
-        let job = download_job(&path, VERSION_1);
 
         let mut jobs = txn.write_jobs()?;
         let mut tree = txn.write_tree()?;
-        assert!(jobs.mark_done(&mut tree, pathid, &job)?);
+        assert!(jobs.mark_done(&mut tree, pathid, JobId(1))?);
         assert_eq!(jobs.get(&tree, &path)?, None);
         assert_eq!(all_jobs(&jobs)?, vec![]);
 
         // Marking done again should return false.
-        assert!(!jobs.mark_done(&mut tree, pathid, &job)?);
+        assert!(!jobs.mark_done(&mut tree, pathid, JobId(1))?);
 
         Ok(())
     }
@@ -692,11 +675,7 @@ mod tests {
         let txn = fixture.db.begin_write()?;
         let mut jobs = txn.write_jobs()?;
 
-        assert!(!jobs.mark_done(
-            &mut txn.write_tree()?,
-            PathId(999),
-            &download_job(&some_path(), VERSION_1)
-        )?);
+        assert!(!jobs.mark_done(&mut txn.write_tree()?, PathId(999), JobId(1))?);
 
         Ok(())
     }
@@ -711,10 +690,10 @@ mod tests {
 
         let mut tree = txn.write_tree()?;
         let mut jobs = txn.write_jobs()?;
-        assert!(!jobs.mark_done(&mut tree, pathid, &download_job(&path, VERSION_2))?);
+        assert!(!jobs.mark_done(&mut tree, pathid, JobId(2))?);
         assert_eq!(
             jobs.get(&tree, &path)?,
-            Some(JobTableEntry::new(download_job(&path, VERSION_1)))
+            Some(JobTableEntry::new(JobId(1), download_job(&path, VERSION_1)))
         );
 
         Ok(())
@@ -733,25 +712,27 @@ mod tests {
 
         // First failure
         let backoff1 = UnixTime::from_secs(1000);
-        assert!(jobs.mark_failed(pathid, &job, Some(&backoff1))?);
+        assert!(jobs.mark_failed(pathid, JobId(1), Some(&backoff1))?);
         assert_eq!(
             jobs.get(&txn.read_tree()?, &path)?,
             Some(JobTableEntry {
+                id: JobId(1),
                 job: job.clone(),
                 failure_count: 1,
-                retry: Some(RetryJob::After(backoff1)),
+                backoff: Some(backoff1),
             })
         );
 
         // Second failure
         let backoff2 = UnixTime::from_secs(2000);
-        assert!(jobs.mark_failed(pathid, &job, Some(&backoff2))?);
+        assert!(jobs.mark_failed(pathid, JobId(1), Some(&backoff2))?);
         assert_eq!(
             jobs.get(&txn.read_tree()?, &path)?,
             Some(JobTableEntry {
+                id: JobId(1),
                 job,
                 failure_count: 2,
-                retry: Some(RetryJob::After(backoff2)),
+                backoff: Some(backoff2),
             })
         );
 
@@ -771,35 +752,38 @@ mod tests {
 
         // First two failures schedule retries.
         let backoff1 = UnixTime::from_secs(1000);
-        assert!(jobs.mark_failed(pathid, &job, Some(&backoff1))?);
+        assert!(jobs.mark_failed(pathid, JobId(1), Some(&backoff1))?);
         assert_eq!(
             jobs.get(&txn.read_tree()?, &path)?,
             Some(JobTableEntry {
+                id: JobId(1),
                 job: job.clone(),
                 failure_count: 1,
-                retry: Some(RetryJob::After(backoff1)),
+                backoff: Some(backoff1),
             })
         );
 
         let backoff2 = UnixTime::from_secs(2000);
-        assert!(jobs.mark_failed(pathid, &job, Some(&backoff2))?);
+        assert!(jobs.mark_failed(pathid, JobId(1), Some(&backoff2))?);
         assert_eq!(
             jobs.get(&txn.read_tree()?, &path)?,
             Some(JobTableEntry {
+                id: JobId(1),
                 job: job.clone(),
                 failure_count: 2,
-                retry: Some(RetryJob::After(backoff2)),
+                backoff: Some(backoff2),
             })
         );
 
-        // Third failure abandons the job while keeping it in the table with retry=None.
-        assert!(jobs.mark_failed(pathid, &job, None)?);
+        // Third failure abandons the job while keeping it in the table with backoff=None.
+        assert!(jobs.mark_failed(pathid, JobId(1), None)?);
         assert_eq!(
             jobs.get(&txn.read_tree()?, &path)?,
             Some(JobTableEntry {
+                id: JobId(1),
                 job,
                 failure_count: 3,
-                retry: None,
+                backoff: None,
             })
         );
         assert_eq!(all_jobs(&jobs)?, vec![pathid]);
@@ -819,86 +803,16 @@ mod tests {
         let mut jobs = txn.write_jobs()?;
 
         // Nonexistent pathid
-        assert!(!jobs.mark_failed(PathId(999), &download_job(&path, VERSION_1), Some(&backoff),)?);
-        assert!(!jobs.mark_failed(PathId(999), &download_job(&path, VERSION_1), None)?);
+        assert!(!jobs.mark_failed(PathId(999), JobId(1), Some(&backoff))?);
+        assert!(!jobs.mark_failed(PathId(999), JobId(1), None)?);
 
-        // Mismatched job
-        assert!(!jobs.mark_failed(pathid, &download_job(&path, VERSION_2), Some(&backoff))?);
-        assert!(!jobs.mark_failed(pathid, &download_job(&path, VERSION_2), None)?);
-
-        assert_eq!(
-            jobs.get(&txn.read_tree()?, &path)?,
-            Some(JobTableEntry::new(download_job(&path, VERSION_1)))
-        );
-
-        Ok(())
-    }
-
-    #[test]
-    fn mark_missing_peers_sets_retry() -> anyhow::Result<()> {
-        let fixture = Fixture::setup()?;
-        let txn = fixture.db.begin_write()?;
-        let path = some_path();
-        let pathid = fixture.create_file(&txn, &path)?;
-        fixture.call_setup(&txn, &path)?;
-        let job = download_job(&path, VERSION_1);
-
-        let mut jobs = txn.write_jobs()?;
-        assert!(jobs.mark_missing_peers(pathid, &job)?);
+        // Mismatched job id
+        assert!(!jobs.mark_failed(pathid, JobId(2), Some(&backoff))?);
+        assert!(!jobs.mark_failed(pathid, JobId(2), None)?);
 
         assert_eq!(
             jobs.get(&txn.read_tree()?, &path)?,
-            Some(JobTableEntry {
-                job,
-                failure_count: 0,
-                retry: Some(RetryJob::WhenPeerConnects),
-            })
-        );
-
-        Ok(())
-    }
-
-    #[test]
-    fn mark_missing_peers_preserves_failure_count() -> anyhow::Result<()> {
-        let fixture = Fixture::setup()?;
-        let txn = fixture.db.begin_write()?;
-        let path = some_path();
-        let pathid = fixture.create_file(&txn, &path)?;
-        fixture.call_setup(&txn, &path)?;
-        let job = download_job(&path, VERSION_1);
-
-        let mut jobs = txn.write_jobs()?;
-        let backoff = UnixTime::from_secs(1000);
-        assert!(jobs.mark_failed(pathid, &job, Some(&backoff))?);
-        assert!(jobs.mark_missing_peers(pathid, &job)?);
-
-        assert_eq!(
-            jobs.get(&txn.read_tree()?, &path)?,
-            Some(JobTableEntry {
-                job,
-                failure_count: 1,
-                retry: Some(RetryJob::WhenPeerConnects),
-            })
-        );
-
-        Ok(())
-    }
-
-    #[test]
-    fn mark_missing_peers_ignores_nonexistent_and_mismatched_job() -> anyhow::Result<()> {
-        let fixture = Fixture::setup()?;
-        let txn = fixture.db.begin_write()?;
-        let path = some_path();
-        let pathid = fixture.create_file(&txn, &path)?;
-        fixture.call_setup(&txn, &path)?;
-
-        let mut jobs = txn.write_jobs()?;
-
-        assert!(!jobs.mark_missing_peers(PathId(999), &download_job(&path, VERSION_1))?);
-        assert!(!jobs.mark_missing_peers(pathid, &download_job(&path, VERSION_2))?);
-        assert_eq!(
-            jobs.get(&txn.read_tree()?, &path)?,
-            Some(JobTableEntry::new(download_job(&path, VERSION_1)))
+            Some(JobTableEntry::new(JobId(1), download_job(&path, VERSION_1)))
         );
 
         Ok(())
@@ -916,28 +830,19 @@ mod tests {
         let mut jobs = txn.write_jobs()?;
         assert_eq!(all_jobs(&jobs)?, vec![pathid]);
 
-        assert!(jobs.mark_missing_peers(pathid, &job)?);
-        assert_eq!(
-            jobs.get(&txn.read_tree()?, &path)?,
-            Some(JobTableEntry {
-                job: job.clone(),
-                failure_count: 0,
-                retry: Some(RetryJob::WhenPeerConnects),
-            })
-        );
-
         let backoff = UnixTime::from_secs(1000);
-        assert!(jobs.mark_failed(pathid, &job, Some(&backoff))?);
+        assert!(jobs.mark_failed(pathid, JobId(1), Some(&backoff))?);
         assert_eq!(
             jobs.get(&txn.read_tree()?, &path)?,
             Some(JobTableEntry {
+                id: JobId(1),
                 job: job.clone(),
                 failure_count: 1,
-                retry: Some(RetryJob::After(backoff)),
+                backoff: Some(backoff),
             })
         );
 
-        assert!(jobs.mark_done(&mut txn.write_tree()?, pathid, &job)?);
+        assert!(jobs.mark_done(&mut txn.write_tree()?, pathid, JobId(1))?);
         assert_eq!(jobs.get(&txn.read_tree()?, &path)?, None);
         assert_eq!(all_jobs(&jobs)?, vec![]);
 
@@ -961,36 +866,39 @@ mod tests {
 
         let backoff = UnixTime::from_secs(1000);
         let mut jobs = txn.write_jobs()?;
-        assert!(jobs.mark_failed(pathid1, &job1, Some(&backoff))?);
-        assert!(jobs.mark_missing_peers(pathid2, &job2)?);
+        assert!(jobs.mark_failed(pathid1, JobId(1), Some(&backoff))?);
+        assert!(jobs.mark_failed(pathid2, JobId(2), None)?);
 
         assert_eq!(all_jobs(&jobs)?, vec![pathid1, pathid2]);
         assert_eq!(
             jobs.get_at_pathid(pathid1)?,
             Some(JobTableEntry {
+                id: JobId(1),
                 job: job1.clone(),
                 failure_count: 1,
-                retry: Some(RetryJob::After(backoff)),
+                backoff: Some(backoff),
             })
         );
         assert_eq!(
             jobs.get_at_pathid(pathid2)?,
             Some(JobTableEntry {
+                id: JobId(2),
                 job: job2.clone(),
-                failure_count: 0,
-                retry: Some(RetryJob::WhenPeerConnects),
+                failure_count: 1,
+                backoff: None,
             })
         );
 
-        assert!(jobs.mark_done(&mut txn.write_tree()?, pathid1, &job1)?);
+        assert!(jobs.mark_done(&mut txn.write_tree()?, pathid1, JobId(1))?);
         assert_eq!(jobs.get_at_pathid(pathid1)?, None);
         assert_eq!(all_jobs(&jobs)?, vec![pathid2]);
         assert_eq!(
             jobs.get_at_pathid(pathid2)?,
             Some(JobTableEntry {
+                id: JobId(2),
                 job: job2,
-                failure_count: 0,
-                retry: Some(RetryJob::WhenPeerConnects),
+                failure_count: 1,
+                backoff: None,
             })
         );
 
@@ -1022,6 +930,24 @@ mod tests {
         assert_eq!(pathid2, sub.blocking_recv()?);
         assert_eq!(pathid3, sub.blocking_recv()?);
         assert!(sub.is_empty());
+
+        // Deleting a job also broadcasts its pathid.
+        let txn = fixture.db.begin_write()?;
+        fixture.delete_file(&txn, &path1)?;
+        txn.commit()?;
+        assert_eq!(pathid1, sub.blocking_recv()?);
+        assert!(sub.is_empty());
+
+        // Recreating the same job assigns a new JobId.
+        let txn = fixture.db.begin_write()?;
+        fixture.create_file(&txn, &path1)?;
+        txn.commit()?;
+        assert_eq!(pathid1, sub.blocking_recv()?);
+        let txn = fixture.db.begin_read()?;
+        assert_eq!(
+            txn.read_jobs()?.get(&txn.read_tree()?, &path1)?,
+            Some(JobTableEntry::new(JobId(4), download_job(&path1, VERSION_1)))
+        );
 
         Ok(())
     }

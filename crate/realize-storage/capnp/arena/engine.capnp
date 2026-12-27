@@ -46,21 +46,18 @@ struct StorageJob {
 
 # An entry in the job table.
 struct JobTableEntry {
+  # Unique identifier for the job.
+  # This is not the path it applies to.
+  id @0: UInt64;
+
   # The job to execute.
-  job @0: StorageJob;
+  job @1: StorageJob;
 
   # Number of times the job failed.
-  failureCount @1: UInt32;
+  failureCount @2: UInt32;
 
-  retry: union {
-    # Ready to run immediately.
-    none @2: Void;
-
-    # Don't retry until that time.
-    #
-    # Time is seconds since the beginning of the Unix epoch.
-    after @3: UInt64;
-
-    whenPeerConnects @4: Void;
-  }
+  # Don't retry until that time.
+  #
+  # Time is seconds since the beginning of the Unix epoch.
+  backoff @3: UInt64;
 }
