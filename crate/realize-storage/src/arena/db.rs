@@ -11,7 +11,7 @@ use super::types::{
     Layer, MarkTableEntry, PeerTableEntry, QueueTableEntry,
 };
 use crate::StorageError;
-use crate::arena::job::{JobReadOperations, ReadableOpenJob, WritableOpenJob};
+use crate::arena::job::{JobReadOperations, Jobs, ReadableOpenJob, WritableOpenJob};
 use crate::arena::types::SettingsTableEntry;
 use crate::error::SanityCheck;
 use crate::types::{PartialInode, PathId};
@@ -191,6 +191,7 @@ pub(crate) struct ArenaDatabase {
 struct Subsystems {
     tree: Tree,
     dirty: Dirty,
+    jobs: Jobs,
     history: History,
     blobs: Blobs,
     cache: Cache,
@@ -309,6 +310,7 @@ impl ArenaDatabase {
             subsystems: Subsystems {
                 tree,
                 dirty,
+                jobs: Jobs::new(),
                 history,
                 blobs,
                 cache,
@@ -347,6 +349,12 @@ impl ArenaDatabase {
     #[allow(dead_code)]
     pub fn dirty(&self) -> &Dirty {
         &self.subsystems.dirty
+    }
+
+    /// Return handle on the Jobs subsystem.
+    #[allow(dead_code)]
+    pub fn jobs(&self) -> &Jobs {
+        &self.subsystems.jobs
     }
 
     /// Return handle on the History subsystem.
@@ -705,6 +713,8 @@ impl<'db> ArenaWriteTransaction<'db> {
     pub(crate) fn write_jobs(&self) -> Result<WritableOpenJob<'_>, StorageError> {
         Ok(WritableOpenJob::new(
             self.tag,
+            &self.subsystems.jobs,
+            &self.after_commit,
             self.inner
                 .open_table(JOB_TABLE)
                 .map_err(|e| StorageError::open_table(e, Location::caller()))?,

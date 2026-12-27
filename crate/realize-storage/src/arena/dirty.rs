@@ -8,38 +8,27 @@ use realize_types::UnixTime;
 use redb::{ReadableTable, Table};
 use std::collections::HashSet;
 use std::time::Duration;
-use tokio::sync::{broadcast, watch};
+use tokio::sync::watch;
 
 pub(crate) struct Dirty {
     watch_tx: watch::Sender<u64>,
     _watch_rx: watch::Receiver<u64>,
-
-    /// Broadcast paths whose job changed.
-    jobs_tx: broadcast::Sender<PathId>,
 }
 
 impl Dirty {
     pub(crate) fn setup(log_table: &impl ReadableTable<u64, PathId>) -> Result<Self, StorageError> {
         let last_counter = highest_counter(log_table)?;
         let (watch_tx, watch_rx) = watch::channel(last_counter);
-        let (jobs_tx, _) = broadcast::channel(32);
 
         Ok(Self {
             watch_tx,
             _watch_rx: watch_rx,
-            jobs_tx,
         })
     }
 
     /// Watch for modification to the dirty tables.
     pub(crate) fn watch(&self) -> watch::Receiver<u64> {
         self.watch_tx.subscribe()
-    }
-
-    /// Subscribe to paths whose job changed.
-    #[allow(dead_code)] // work in progress
-    pub(crate) fn subscribe(&self) -> broadcast::Receiver<PathId> {
-        self.jobs_tx.subscribe()
     }
 }
 
@@ -112,28 +101,16 @@ impl<'a> Drop for WritableOpenDirty<'a> {
             return;
         }
         let pathids = std::mem::take(&mut self.dirty_pathids);
-        let jobs_tx = self.dirty.jobs_tx.clone();
         self.before_commit.add(move |txn| {
-            let tree = txn.read_tree()?;
+            let mut tree = txn.write_tree()?;
             let cache = txn.read_cache()?;
             let blobs = txn.read_blobs()?;
             let marks = txn.read_marks()?;
             let mut jobs = txn.write_jobs()?;
-            let mut modified = vec![];
+
             for pathid in pathids {
-                if jobs.setup(&tree, &cache, &blobs, &marks, pathid)? {
-                    modified.push(pathid);
-                }
+                jobs.setup(&mut tree, &cache, &blobs, &marks, pathid)?;
             }
-
-            if !modified.is_empty() {
-                txn.after_commit(move || {
-                    for pathid in modified {
-                        let _ = jobs_tx.send(pathid);
-                    }
-                });
-            }
-
             Ok(())
         });
     }
