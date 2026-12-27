@@ -4,6 +4,7 @@ use crate::arena::job::JobReadOperations;
 use crate::arena::types::{JobTableEntry, StorageJob};
 use crate::types::PathId;
 use crate::{JobStatus, RetryJob, StorageError};
+use futures::future::BoxFuture;
 use realize_types::UnixTime;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -12,7 +13,14 @@ use tokio::sync::{broadcast, mpsc};
 use tokio::task::{self, JoinHandle, JoinSet};
 use tokio::time;
 use tokio_util::sync::CancellationToken;
-use tokio_util::task::JoinMap;
+use tokio_util::task::{AbortOnDropHandle, JoinMap};
+
+type JobProcessor = Box<
+    dyn (Fn(Arc<ArenaDatabase>, StorageJob) -> BoxFuture<'static, Result<JobStatus, StorageError>>)
+        + Sync
+        + Send
+        + 'static,
+>;
 
 // The engine processes jobs stored in the database and keeps track of
 // their results
@@ -22,12 +30,7 @@ use tokio_util::task::JoinMap;
 struct NextEngine {
     db: Arc<ArenaDatabase>,
     retry_strategy: Box<dyn (Fn(u32) -> Option<Duration>) + Sync + Send + 'static>,
-    processor: Box<
-        dyn (Fn(&Arc<ArenaDatabase>, StorageJob) -> Result<JobStatus, StorageError>)
-            + Sync
-            + Send
-            + 'static,
-    >,
+    processor: JobProcessor,
 }
 
 impl NextEngine {
@@ -35,20 +38,20 @@ impl NextEngine {
     ///
     /// `job_retry_strategy` returns the delay before the next attempt given the failure count,
     /// or `None` to abandon the job.
-    /// `job_processor` executes a single [`StorageJob`] synchronously (called inside
-    /// `spawn_blocking`) and returns `None` if the job is not handled by it.
-    fn new(
+    /// `job_processor` executes a single [`StorageJob`] asynchronously.
+    fn new<F, Fut>(
         db: &Arc<ArenaDatabase>,
         job_retry_strategy: impl (Fn(u32) -> Option<Duration>) + Sync + Send + 'static,
-        job_processor: impl (Fn(&Arc<ArenaDatabase>, StorageJob) -> Result<JobStatus, StorageError>)
-        + Sync
-        + Send
-        + 'static,
-    ) -> Arc<NextEngine> {
+        job_processor: F,
+    ) -> Arc<NextEngine>
+    where
+        F: Fn(Arc<ArenaDatabase>, StorageJob) -> Fut + Sync + Send + 'static,
+        Fut: Future<Output = Result<JobStatus, StorageError>> + Send + 'static,
+    {
         Arc::new(NextEngine {
             db: Arc::clone(db),
             retry_strategy: Box::new(job_retry_strategy),
-            processor: Box::new(job_processor),
+            processor: Box::new(move |db, job| Box::pin(job_processor(db, job))),
         })
     }
 
@@ -310,12 +313,16 @@ impl NextEngine {
                 failure_count + 1,
             );
 
-            let result = match task::spawn_blocking({
+            let result = match AbortOnDropHandle::new(tokio::spawn({
                 let this = Arc::clone(self);
                 let job = job.clone();
-
-                move || (this.processor)(&this.db, job)
-            })
+                let db = Arc::clone(&this.db);
+                async move {
+                    let fut = (this.processor)(db, job);
+                    drop(this);
+                    fut.await
+                }
+            }))
             .await
             {
                 Ok(result) => result,
@@ -744,7 +751,8 @@ mod tests {
     async fn shutdown_when_idle() -> anyhow::Result<()> {
         let fixture = Fixture::setup()?;
 
-        let handle = NextEngine::new(&fixture.db, never_retry, |_, _| Ok(JobStatus::Done)).start();
+        let handle =
+            NextEngine::new(&fixture.db, never_retry, async |_, _| Ok(JobStatus::Done)).start();
         handle.stop().await?;
 
         Ok(())
@@ -760,8 +768,11 @@ mod tests {
 
         let (tx, mut rx) = mpsc::unbounded_channel();
         let handle = NextEngine::new(&fixture.db, never_retry, move |_, job| {
-            let _ = tx.send(job);
-            Ok(JobStatus::Done)
+            let tx = tx.clone();
+            async move {
+                let _ = tx.send(job);
+                Ok(JobStatus::Done)
+            }
         })
         .start();
 
@@ -792,8 +803,11 @@ mod tests {
         let fixture = Fixture::setup()?;
         let (tx, mut rx) = mpsc::unbounded_channel();
         let handle = NextEngine::new(&fixture.db, never_retry, move |_, job| {
-            let _ = tx.send(job);
-            Ok(JobStatus::Done)
+            let tx = tx.clone();
+            async move {
+                let _ = tx.send(job);
+                Ok(JobStatus::Done)
+            }
         })
         .start();
 
@@ -824,8 +838,11 @@ mod tests {
         let engine = NextEngine::new(&fixture.db, always_retry, {
             let calls = Arc::clone(&calls);
             move |_, _| {
-                calls.fetch_add(1, Ordering::SeqCst);
-                Ok(JobStatus::Abandoned("precondition_failed"))
+                let calls = Arc::clone(&calls);
+                async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(JobStatus::Abandoned("precondition_failed"))
+                }
             }
         });
 
@@ -852,8 +869,11 @@ mod tests {
         let engine = NextEngine::new(&fixture.db, never_retry, {
             let calls = Arc::clone(&calls);
             move |_, _| {
-                calls.fetch_add(1, Ordering::SeqCst);
-                Ok(JobStatus::Cancelled)
+                let calls = Arc::clone(&calls);
+                async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(JobStatus::Cancelled)
+                }
             }
         });
 
@@ -889,11 +909,14 @@ mod tests {
             {
                 let attempts = Arc::clone(&attempts);
                 move |_, _| {
-                    let n = attempts.fetch_add(1, Ordering::SeqCst) + 1;
-                    if n < 3 {
-                        Err(StorageError::Unavailable)
-                    } else {
-                        Ok(JobStatus::Done)
+                    let attempts = Arc::clone(&attempts);
+                    async move {
+                        let n = attempts.fetch_add(1, Ordering::SeqCst) + 1;
+                        if n < 3 {
+                            Err(StorageError::Unavailable)
+                        } else {
+                            Ok(JobStatus::Done)
+                        }
                     }
                 }
             },
@@ -928,8 +951,11 @@ mod tests {
             {
                 let attempts = Arc::clone(&attempts);
                 move |_, _| {
-                    attempts.fetch_add(1, Ordering::SeqCst);
-                    Err(StorageError::Unavailable)
+                    let attempts = Arc::clone(&attempts);
+                    async move {
+                        attempts.fetch_add(1, Ordering::SeqCst);
+                        Err(StorageError::Unavailable)
+                    }
                 }
             },
         );
@@ -970,8 +996,11 @@ mod tests {
         let handle = NextEngine::new(&fixture.db, never_retry, {
             let seen = Arc::clone(&seen);
             move |_, job| {
-                seen.lock().unwrap().push(job);
-                Ok(JobStatus::Done)
+                let seen = Arc::clone(&seen);
+                async move {
+                    seen.lock().unwrap().push(job);
+                    Ok(JobStatus::Done)
+                }
             }
         })
         .start();
@@ -1017,8 +1046,11 @@ mod tests {
         let started = Instant::now();
         let (tx, mut rx) = mpsc::unbounded_channel();
         let handle = NextEngine::new(&fixture.db, never_retry, move |_, job| {
-            let _ = tx.send((Instant::now(), job));
-            Ok(JobStatus::Done)
+            let tx = tx.clone();
+            async move {
+                let _ = tx.send((Instant::now(), job));
+                Ok(JobStatus::Done)
+            }
         })
         .start();
 
@@ -1055,19 +1087,17 @@ mod tests {
             let attempts = Arc::clone(&attempts);
             let observed_retry = Arc::clone(&observed_retry);
             move |db, _| {
-                let n = attempts.fetch_add(1, Ordering::SeqCst) + 1;
-                if n == 1 {
-                    Ok(JobStatus::NoPeers)
-                } else {
-                    let entry = db
-                        .begin_read()
-                        .unwrap()
-                        .read_jobs()
-                        .unwrap()
-                        .get_at_pathid(pathid)
-                        .unwrap();
-                    *observed_retry.lock().unwrap() = entry;
-                    Ok(JobStatus::Done)
+                let attempts = Arc::clone(&attempts);
+                let observed_retry = Arc::clone(&observed_retry);
+                async move {
+                    let n = attempts.fetch_add(1, Ordering::SeqCst) + 1;
+                    if n == 1 {
+                        Ok(JobStatus::NoPeers)
+                    } else {
+                        let entry = get_job_entry(&db, pathid).await.unwrap().unwrap();
+                        *observed_retry.lock().unwrap() = entry;
+                        Ok(JobStatus::Done)
+                    }
                 }
             }
         });
@@ -1094,14 +1124,18 @@ mod tests {
         let path = Path::parse("cancel_me.txt")?;
         let pathid = fixture.create_file(&path)?;
 
-        let fail_first = AtomicBool::new(true);
+        let fail_first = Arc::new(AtomicBool::new(true));
         let (tx, mut rx) = mpsc::unbounded_channel();
         let engine = NextEngine::new(&fixture.db, always_retry, move |_, job| {
-            let _ = tx.send(job);
-            if fail_first.swap(false, Ordering::SeqCst) {
-                Err(StorageError::Unavailable)
-            } else {
-                Ok(JobStatus::Done)
+            let fail_first = Arc::clone(&fail_first);
+            let tx = tx.clone();
+            async move {
+                let _ = tx.send(job);
+                if fail_first.swap(false, Ordering::SeqCst) {
+                    Err(StorageError::Unavailable)
+                } else {
+                    Ok(JobStatus::Done)
+                }
             }
         });
         let handle = engine.start();
@@ -1143,6 +1177,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cancels_in_flight_job_when_removed_from_db() -> anyhow::Result<()> {
+        struct DropSignal(Option<tokio::sync::oneshot::Sender<()>>);
+        impl Drop for DropSignal {
+            fn drop(&mut self) {
+                if let Some(tx) = self.0.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+
+        let fixture = Fixture::setup()?;
+        let path = Path::parse("in_flight.txt")?;
+        fixture.create_file(&path)?;
+
+        let (started_tx, mut started_rx) = mpsc::unbounded_channel();
+        let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel();
+        let dropped_tx = Arc::new(Mutex::new(Some(dropped_tx)));
+        let handle = NextEngine::new(&fixture.db, never_retry, move |_, _| {
+            let started_tx = started_tx.clone();
+            let dropped_tx = Arc::clone(&dropped_tx);
+            async move {
+                let _guard = DropSignal(dropped_tx.lock().unwrap().take());
+                let _ = started_tx.send(());
+                std::future::pending::<()>().await;
+                Ok(JobStatus::Done)
+            }
+        })
+        .start();
+
+        time::timeout(TIMEOUT, started_rx.recv()).await?.unwrap();
+
+        // Deleting the file should abort the in-flight async job processor.
+        fixture.delete_file(&path)?;
+        time::timeout(TIMEOUT, dropped_rx).await??;
+
+        handle.stop().await?;
+
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn replaces_job_when_updated_in_db() -> anyhow::Result<()> {
         let fixture = Fixture::setup()?;
         let path = Path::parse("replace_me.txt")?;
@@ -1150,12 +1225,15 @@ mod tests {
 
         let (tx, mut rx) = mpsc::unbounded_channel();
         let handle = NextEngine::new(&fixture.db, always_retry, move |_, job| {
-            let _ = tx.send(job.clone());
-            match job {
-                StorageJob::External(Job::Download(_, hash)) if hash == VERSION_1 => {
-                    Err(StorageError::Unavailable)
+            let tx = tx.clone();
+            async move {
+                let _ = tx.send(job.clone());
+                match job {
+                    StorageJob::External(Job::Download(_, hash)) if hash == VERSION_1 => {
+                        Err(StorageError::Unavailable)
+                    }
+                    _ => Ok(JobStatus::Done),
                 }
-                _ => Ok(JobStatus::Done),
             }
         })
         .start();
@@ -1196,8 +1274,11 @@ mod tests {
 
         let (tx, mut rx) = mpsc::unbounded_channel();
         let handle = NextEngine::new(&fixture.db, never_retry, move |_, job| {
-            let _ = tx.send(job);
-            Ok(JobStatus::Done)
+            let tx = tx.clone();
+            async move {
+                let _ = tx.send(job);
+                Ok(JobStatus::Done)
+            }
         })
         .start();
 
@@ -1228,17 +1309,22 @@ mod tests {
         let entry = fixture.get_job(pathid)?.unwrap();
 
         let (v1_started_tx, mut v1_started_rx) = mpsc::unbounded_channel();
-        let (v1_release_tx, v1_release_rx) = std::sync::mpsc::channel::<()>();
-        let v1_release_rx = Mutex::new(v1_release_rx);
+        let v1_release = Arc::new(tokio::sync::Notify::new());
         let attempts = Arc::new(AtomicUsize::new(0));
 
         let engine = NextEngine::new(&fixture.db, always_retry, {
             let attempts = Arc::clone(&attempts);
+            let v1_release = Arc::clone(&v1_release);
             move |_, _| {
-                attempts.fetch_add(1, Ordering::SeqCst);
-                let _ = v1_started_tx.send(());
-                let _ = v1_release_rx.lock().unwrap().recv();
-                Err(StorageError::Unavailable)
+                let attempts = Arc::clone(&attempts);
+                let v1_started_tx = v1_started_tx.clone();
+                let v1_release = Arc::clone(&v1_release);
+                async move {
+                    attempts.fetch_add(1, Ordering::SeqCst);
+                    let _ = v1_started_tx.send(());
+                    v1_release.notified().await;
+                    Err(StorageError::Unavailable)
+                }
             }
         });
 
@@ -1247,7 +1333,7 @@ mod tests {
             async move { engine.process_job(pathid, entry).await }
         });
 
-        // Wait until VERSION_1 is actively running in spawn_blocking.
+        // Wait until VERSION_1 is actively running.
         time::timeout(TIMEOUT, v1_started_rx.recv()).await?.unwrap();
 
         // Update to VERSION_2 while VERSION_1 is still executing.
@@ -1255,7 +1341,7 @@ mod tests {
 
         // Let VERSION_1 finish with an error; its mark_failed should see the job is outdated
         // and return immediately without entering the 60s retry backoff.
-        v1_release_tx.send(())?;
+        v1_release.notify_one();
 
         time::timeout(TIMEOUT, handle).await???;
         assert_eq!(1, attempts.load(Ordering::SeqCst));
@@ -1314,21 +1400,28 @@ mod tests {
         let deleted_pathid = fixture.create_file(&deleted_path)?;
 
         let (tx, rx) = mpsc::channel(16);
-        let fail_deleted = AtomicBool::new(true);
+        let fail_deleted = Arc::new(AtomicBool::new(true));
         let (deleted_tx, mut deleted_rx) = mpsc::unbounded_channel();
 
         let engine = NextEngine::new(&fixture.db, always_retry, {
             let deleted_path = deleted_path.clone();
-            move |_, job| match &job {
-                StorageJob::External(Job::Download(p, _)) if *p == deleted_path => {
-                    let _ = deleted_tx.send(job);
-                    if fail_deleted.swap(false, Ordering::SeqCst) {
-                        Err(StorageError::Unavailable)
-                    } else {
-                        Ok(JobStatus::Done)
+            move |_, job| {
+                let deleted_path = deleted_path.clone();
+                let deleted_tx = deleted_tx.clone();
+                let fail_deleted = Arc::clone(&fail_deleted);
+                async move {
+                    match &job {
+                        StorageJob::External(Job::Download(p, _)) if *p == deleted_path => {
+                            let _ = deleted_tx.send(job);
+                            if fail_deleted.swap(false, Ordering::SeqCst) {
+                                Err(StorageError::Unavailable)
+                            } else {
+                                Ok(JobStatus::Done)
+                            }
+                        }
+                        _ => Ok(JobStatus::Done),
                     }
                 }
-                _ => Ok(JobStatus::Done),
             }
         });
         let handle = engine.start_job_loop(tx.clone(), rx);
@@ -1389,11 +1482,16 @@ mod tests {
 
         let handle = NextEngine::new(&fixture.db, never_retry, {
             let panic_path = panic_path.clone();
-            move |_, job| match &job {
-                StorageJob::External(Job::Download(p, _)) if *p == panic_path => {
-                    panic!("simulated processor panic");
+            move |_, job| {
+                let panic_path = panic_path.clone();
+                async move {
+                    match &job {
+                        StorageJob::External(Job::Download(p, _)) if *p == panic_path => {
+                            panic!("simulated processor panic");
+                        }
+                        _ => Ok(JobStatus::Done),
+                    }
                 }
-                _ => Ok(JobStatus::Done),
             }
         })
         .start();
@@ -1448,11 +1546,14 @@ mod tests {
             {
                 let attempts = Arc::clone(&attempts);
                 move |_, _| {
-                    let n = attempts.fetch_add(1, Ordering::SeqCst) + 1;
-                    if n < 3 {
-                        panic!("simulated processor panic #{n}");
-                    } else {
-                        Ok(JobStatus::Done)
+                    let attempts = Arc::clone(&attempts);
+                    async move {
+                        let n = attempts.fetch_add(1, Ordering::SeqCst) + 1;
+                        if n < 3 {
+                            panic!("simulated processor panic #{n}");
+                        } else {
+                            Ok(JobStatus::Done)
+                        }
                     }
                 }
             },
