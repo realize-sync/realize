@@ -693,6 +693,25 @@ impl StorageJob {
             _ => None,
         }
     }
+
+    #[allow(dead_code)] // work in progress
+    pub(crate) fn kind(&self) -> JobKind {
+        match self {
+            Self::External(_) => JobKind::External,
+            _ => JobKind::Internal,
+        }
+    }
+}
+
+/// Different kind of jobs.
+///
+/// External jobs require the networ and internal jobs work on the
+/// database and local store.
+#[allow(dead_code)] // work in progress
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum JobKind {
+    External,
+    Internal,
 }
 
 /// An entry in the job table.
@@ -2302,6 +2321,28 @@ mod tests {
         assert_eq!(
             unprotect,
             JobTableEntry::from_bytes(unprotect.to_bytes()?.as_slice())?
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn job_kind() -> anyhow::Result<()> {
+        assert_eq!(
+            JobKind::External,
+            StorageJob::External(Job::Download(
+                realize_types::Path::parse("foo.txt")?,
+                Hash([0x01; 32]),
+            ))
+            .kind()
+        );
+        assert_eq!(
+            JobKind::Internal,
+            StorageJob::Unrealize {
+                pathid: PathId(1),
+                indexed_hash: Hash([0x02; 32]),
+            }
+            .kind()
         );
 
         Ok(())
