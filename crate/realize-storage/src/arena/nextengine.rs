@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{broadcast, mpsc};
-use tokio::task::{self, JoinHandle, JoinSet};
+use tokio::task::{self, JoinSet};
 use tokio::time;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::{AbortOnDropHandle, JoinMap};
@@ -348,12 +348,12 @@ impl NextEngine {
         &self,
         jobs: &JobTracker,
         tx: &mpsc::Sender<JobLoopEvent>,
-    ) -> JoinHandle<Result<(), StorageError>> {
+    ) -> AbortOnDropHandle<Result<(), StorageError>> {
         let active = jobs.processing().collect::<HashMap<_, _>>();
         let db = Arc::clone(&self.db);
         let tx = tx.clone();
 
-        task::spawn_blocking(move || scan_jobs(&db, tx, active))
+        AbortOnDropHandle::new(task::spawn_blocking(move || scan_jobs(&db, tx, active)))
     }
 }
 
@@ -526,7 +526,7 @@ async fn broadcast_loop(
                     if tx.send(JobLoopEvent::ScheduleJob(pathid)).await.is_err(){
                         return;
                     }
-                }Ok(JobEvent::Cancelled(pathid,jobid)) => {
+                }Ok(JobEvent::Cancelled(pathid, jobid)) => {
                     if tx.send(JobLoopEvent::JobCancelled(pathid,jobid)).await.is_err(){
                         return;
                     }
