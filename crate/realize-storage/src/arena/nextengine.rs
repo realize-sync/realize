@@ -476,8 +476,14 @@ async fn mark_done(
     jobid: JobId,
 ) -> Result<(), StorageError> {
     db.write_with(move |txn| {
-        txn.write_jobs()?
-            .mark_done(&mut txn.write_tree()?, pathid, jobid)?;
+        {
+            let mut tree = txn.write_tree()?;
+            let cache = txn.read_cache()?;
+            let marks = txn.read_marks()?;
+            let blobs = txn.read_blobs()?;
+            txn.write_jobs()?
+                .mark_done(&mut tree, &cache, &blobs, &marks, pathid, jobid)?;
+        }
         txn.commit()?;
 
         Ok(())

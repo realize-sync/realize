@@ -252,20 +252,47 @@ impl<'a> WritableOpenJob<'a> {
         }
     }
 
-    /// Mark the the job done.
+    /// Check a job reported as done, update the database.
     ///
-    /// Return true if there was a matching job that was removed.
+    /// - If there is no job or if there is already another job, ignore the call. Given the
+    ///   way jobs are automatically updated, it's very likely that a successful job is already
+    ///   deleted or replaced at the time this method is called.
+    /// - If the job is not really done, it is marked as abandoned.
+    /// - If the job is done, but another job is necessary, create that new job immediately
+    /// - If the job is really done, remove it
+    ///
+    /// Return true if something was changed on the database.
     pub(crate) fn mark_done(
         &mut self,
         tree: &mut WritableOpenTree,
+        cache: &impl CacheReadOperations,
+        blobs: &impl BlobReadOperations,
+        marks: &impl super::mark::MarkReadOperations,
         pathid: PathId,
         jobid: JobId,
     ) -> Result<bool, StorageError> {
-        if let Some(entry) = self.get_at_pathid(pathid)?
+        if let Some(mut entry) = self.get_at_pathid(pathid)?
             && entry.id == jobid
         {
-            log::trace!("[{}] Job #{jobid} for {pathid} is done", self.tag);
-            tree.remove_and_decref(pathid, &mut self.job_table, pathid)?;
+            let job = engine::build_job(tree, cache, blobs, marks, pathid)?;
+            if job.as_ref().is_some_and(|job| *job == entry.job) {
+                log::error!(
+                    "[{}] Job #{jobid} for {pathid} reported as done, but still needed. Marking it abandoned: {:?}",
+                    self.tag,
+                    entry.job
+                );
+                entry.failure_count += 1;
+                entry.backoff = None;
+                self.job_table
+                    .insert(pathid, Holder::with_content(entry)?)?;
+            } else if job.is_some() {
+                log::trace!("[{}] Job #{jobid} for {pathid} is to be replaced", self.tag);
+                self.insert_or_delete(tree, pathid, job)?;
+            } else {
+                log::debug!("[{}] Job #{jobid} for {pathid} is done", self.tag);
+
+                tree.remove_and_decref(pathid, &mut self.job_table, pathid)?;
+            }
 
             Ok(true)
         } else {
@@ -361,9 +388,10 @@ impl<'a> Iterator for AllJobsIterator<'a> {
 mod tests {
     use super::*;
     use crate::arena::db::{ArenaDatabase, ArenaWriteTransaction};
+    use crate::arena::types::Version;
     use crate::{Job, Mark};
     use assert_fs::TempDir;
-    use realize_types::{Arena, Hash, Path, Peer};
+    use realize_types::{Arena, ByteRanges, Hash, Path, Peer};
     use std::sync::Arc;
 
     const VERSION_1: Hash = Hash([1u8; 32]);
@@ -410,6 +438,16 @@ mod tests {
 
         /// Create a file at `path` and mark it for download.
         fn create_file(&self, txn: &ArenaWriteTransaction, path: &Path) -> anyhow::Result<PathId> {
+            self.create_file_with_mark(txn, path, Mark::Keep)
+        }
+
+        /// Create a file at `path` with the given mark.
+        fn create_file_with_mark(
+            &self,
+            txn: &ArenaWriteTransaction,
+            path: &Path,
+            mark: Mark,
+        ) -> anyhow::Result<PathId> {
             let mut marks = txn.write_marks()?;
             let mut tree = txn.write_tree()?;
             let mut blobs = txn.write_blobs()?;
@@ -425,7 +463,7 @@ mod tests {
                 10,
                 VERSION_1,
             )?;
-            marks.set(&mut tree, &mut dirty, path, Mark::Keep)?;
+            marks.set(&mut tree, &mut dirty, path, mark)?;
 
             Ok(tree.resolve(path)?.unwrap())
         }
@@ -472,6 +510,28 @@ mod tests {
             Ok(())
         }
 
+        /// Mark the download of `VERSION_1` at `path` as complete and verified.
+        fn complete_download(
+            &self,
+            txn: &ArenaWriteTransaction,
+            path: &Path,
+        ) -> anyhow::Result<()> {
+            let marks = txn.read_marks()?;
+            let mut tree = txn.write_tree()?;
+            let mut dirty = txn.write_dirty()?;
+            let mut blobs = txn.write_blobs()?;
+            blobs.create(&mut tree, &marks, path, &VERSION_1, 10)?;
+            blobs.extend_cache_status(
+                &tree,
+                path,
+                &Version::Indexed(VERSION_1),
+                &ByteRanges::single(0, 10),
+            )?;
+            blobs.mark_verified(&tree, &mut dirty, path, &VERSION_1)?;
+
+            Ok(())
+        }
+
         /// Call `jobs.setup` on the file at `path`.
         fn call_setup(&self, txn: &ArenaWriteTransaction, path: &Path) -> anyhow::Result<bool> {
             let marks = txn.read_marks()?;
@@ -483,6 +543,24 @@ mod tests {
             let pathid = tree.resolve(path)?.unwrap();
 
             let changed = jobs.setup(&mut tree, &cache, &blobs, &marks, pathid)?;
+
+            Ok(changed)
+        }
+
+        /// Call `jobs.mark_done` on `pathid` and `jobid`.
+        fn call_mark_done(
+            &self,
+            txn: &ArenaWriteTransaction,
+            pathid: PathId,
+            jobid: JobId,
+        ) -> anyhow::Result<bool> {
+            let marks = txn.read_marks()?;
+            let mut tree = txn.write_tree()?;
+            let cache = txn.read_cache()?;
+            let blobs = txn.read_blobs()?;
+            let mut jobs = txn.write_jobs()?;
+
+            let changed = jobs.mark_done(&mut tree, &cache, &blobs, &marks, pathid, jobid)?;
 
             Ok(changed)
         }
@@ -660,21 +738,136 @@ mod tests {
     }
 
     #[test]
-    fn mark_done_removes_matching_job() -> anyhow::Result<()> {
+    fn mark_done_removes_completed_job() -> anyhow::Result<()> {
+        let fixture = Fixture::setup()?;
+        let mut sub = fixture.db.jobs().subscribe();
+        let path = some_path();
+
+        let txn = fixture.db.begin_write()?;
+        let pathid = fixture.create_file(&txn, &path)?;
+        txn.commit()?;
+        assert_eq!(JobEvent::Created(pathid), sub.blocking_recv()?);
+
+        let txn = fixture.db.begin_write()?;
+        fixture.complete_download(&txn, &path)?;
+
+        assert!(fixture.call_mark_done(&txn, pathid, JobId(1))?);
+        assert_eq!(txn.read_jobs()?.get(&txn.read_tree()?, &path)?, None);
+        assert_eq!(all_jobs(&txn.read_jobs()?)?, vec![]);
+
+        // Marking done again should return false.
+        assert!(!fixture.call_mark_done(&txn, pathid, JobId(1))?);
+
+        txn.commit()?;
+        assert!(sub.is_empty());
+
+        Ok(())
+    }
+
+    #[test]
+    fn mark_done_abandons_job_still_needed() -> anyhow::Result<()> {
+        let fixture = Fixture::setup()?;
+        let mut sub = fixture.db.jobs().subscribe();
+        let path = some_path();
+        let job = download_job(&path, VERSION_1);
+
+        let txn = fixture.db.begin_write()?;
+        let pathid = fixture.create_file(&txn, &path)?;
+        txn.commit()?;
+        assert_eq!(JobEvent::Created(pathid), sub.blocking_recv()?);
+
+        // Reporting the job done when it is still needed marks it abandoned.
+        let txn = fixture.db.begin_write()?;
+        assert!(fixture.call_mark_done(&txn, pathid, JobId(1))?);
+        assert_eq!(
+            txn.read_jobs()?.get(&txn.read_tree()?, &path)?,
+            Some(JobTableEntry {
+                id: JobId(1),
+                job: job.clone(),
+                failure_count: 1,
+                backoff: None,
+            })
+        );
+        assert_eq!(all_jobs(&txn.read_jobs()?)?, vec![pathid]);
+        txn.commit()?;
+        assert!(sub.is_empty());
+
+        // If the job previously had a backoff, reporting it done while still
+        // needed increments failure_count and clears backoff.
+        let txn = fixture.db.begin_write()?;
+        let backoff = UnixTime::from_secs(1000);
+        assert!(
+            txn.write_jobs()?
+                .mark_failed(pathid, JobId(1), Some(&backoff))?
+        );
+        assert!(fixture.call_mark_done(&txn, pathid, JobId(1))?);
+        assert_eq!(
+            txn.read_jobs()?.get(&txn.read_tree()?, &path)?,
+            Some(JobTableEntry {
+                id: JobId(1),
+                job,
+                failure_count: 3,
+                backoff: None,
+            })
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn mark_done_replaces_job_when_another_is_needed() -> anyhow::Result<()> {
+        let fixture = Fixture::setup()?;
+        let mut sub = fixture.db.jobs().subscribe();
+        let path = some_path();
+
+        let txn = fixture.db.begin_write()?;
+        let pathid = fixture.create_file_with_mark(&txn, &path, Mark::Own)?;
+        txn.commit()?;
+        assert_eq!(JobEvent::Created(pathid), sub.blocking_recv()?);
+
+        // Completing the download on an Own file makes a Realize job necessary next.
+        let txn = fixture.db.begin_write()?;
+        let backoff = UnixTime::from_secs(1000);
+        assert!(
+            txn.write_jobs()?
+                .mark_failed(pathid, JobId(1), Some(&backoff))?
+        );
+        fixture.complete_download(&txn, &path)?;
+
+        assert!(fixture.call_mark_done(&txn, pathid, JobId(1))?);
+        assert_eq!(
+            txn.read_jobs()?.get(&txn.read_tree()?, &path)?,
+            Some(JobTableEntry::new(
+                JobId(2),
+                StorageJob::Realize {
+                    pathid,
+                    hash: VERSION_1,
+                }
+            ))
+        );
+        assert_eq!(all_jobs(&txn.read_jobs()?)?, vec![pathid]);
+
+        txn.commit()?;
+        assert_eq!(JobEvent::Created(pathid), sub.blocking_recv()?);
+        assert!(sub.is_empty());
+
+        Ok(())
+    }
+
+    #[test]
+    fn mark_done_replaces_job_when_file_updated() -> anyhow::Result<()> {
         let fixture = Fixture::setup()?;
         let txn = fixture.db.begin_write()?;
         let path = some_path();
         let pathid = fixture.create_file(&txn, &path)?;
         fixture.call_setup(&txn, &path)?;
 
-        let mut jobs = txn.write_jobs()?;
-        let mut tree = txn.write_tree()?;
-        assert!(jobs.mark_done(&mut tree, pathid, JobId(1))?);
-        assert_eq!(jobs.get(&tree, &path)?, None);
-        assert_eq!(all_jobs(&jobs)?, vec![]);
-
-        // Marking done again should return false.
-        assert!(!jobs.mark_done(&mut tree, pathid, JobId(1))?);
+        fixture.update_file(&txn, &path)?;
+        assert!(fixture.call_mark_done(&txn, pathid, JobId(1))?);
+        assert_eq!(
+            txn.read_jobs()?.get(&txn.read_tree()?, &path)?,
+            Some(JobTableEntry::new(JobId(2), download_job(&path, VERSION_2)))
+        );
 
         Ok(())
     }
@@ -683,9 +876,8 @@ mod tests {
     fn mark_done_ignores_nonexistent_job() -> anyhow::Result<()> {
         let fixture = Fixture::setup()?;
         let txn = fixture.db.begin_write()?;
-        let mut jobs = txn.write_jobs()?;
 
-        assert!(!jobs.mark_done(&mut txn.write_tree()?, PathId(999), JobId(1))?);
+        assert!(!fixture.call_mark_done(&txn, PathId(999), JobId(1))?);
 
         Ok(())
     }
@@ -698,11 +890,9 @@ mod tests {
         let pathid = fixture.create_file(&txn, &path)?;
         fixture.call_setup(&txn, &path)?;
 
-        let mut tree = txn.write_tree()?;
-        let mut jobs = txn.write_jobs()?;
-        assert!(!jobs.mark_done(&mut tree, pathid, JobId(2))?);
+        assert!(!fixture.call_mark_done(&txn, pathid, JobId(2))?);
         assert_eq!(
-            jobs.get(&tree, &path)?,
+            txn.read_jobs()?.get(&txn.read_tree()?, &path)?,
             Some(JobTableEntry::new(JobId(1), download_job(&path, VERSION_1)))
         );
 
@@ -837,24 +1027,27 @@ mod tests {
         fixture.call_setup(&txn, &path)?;
         let job = download_job(&path, VERSION_1);
 
-        let mut jobs = txn.write_jobs()?;
-        assert_eq!(all_jobs(&jobs)?, vec![pathid]);
+        {
+            let mut jobs = txn.write_jobs()?;
+            assert_eq!(all_jobs(&jobs)?, vec![pathid]);
 
-        let backoff = UnixTime::from_secs(1000);
-        assert!(jobs.mark_failed(pathid, JobId(1), Some(&backoff))?);
-        assert_eq!(
-            jobs.get(&txn.read_tree()?, &path)?,
-            Some(JobTableEntry {
-                id: JobId(1),
-                job: job.clone(),
-                failure_count: 1,
-                backoff: Some(backoff),
-            })
-        );
+            let backoff = UnixTime::from_secs(1000);
+            assert!(jobs.mark_failed(pathid, JobId(1), Some(&backoff))?);
+            assert_eq!(
+                jobs.get(&txn.read_tree()?, &path)?,
+                Some(JobTableEntry {
+                    id: JobId(1),
+                    job: job.clone(),
+                    failure_count: 1,
+                    backoff: Some(backoff),
+                })
+            );
+        }
 
-        assert!(jobs.mark_done(&mut txn.write_tree()?, pathid, JobId(1))?);
-        assert_eq!(jobs.get(&txn.read_tree()?, &path)?, None);
-        assert_eq!(all_jobs(&jobs)?, vec![]);
+        fixture.complete_download(&txn, &path)?;
+        assert!(fixture.call_mark_done(&txn, pathid, JobId(1))?);
+        assert_eq!(txn.read_jobs()?.get(&txn.read_tree()?, &path)?, None);
+        assert_eq!(all_jobs(&txn.read_jobs()?)?, vec![]);
 
         Ok(())
     }
@@ -874,32 +1067,36 @@ mod tests {
         let job1 = download_job(&path1, VERSION_1);
         let job2 = download_job(&path2, VERSION_1);
 
-        let backoff = UnixTime::from_secs(1000);
-        let mut jobs = txn.write_jobs()?;
-        assert!(jobs.mark_failed(pathid1, JobId(1), Some(&backoff))?);
-        assert!(jobs.mark_failed(pathid2, JobId(2), None)?);
+        {
+            let backoff = UnixTime::from_secs(1000);
+            let mut jobs = txn.write_jobs()?;
+            assert!(jobs.mark_failed(pathid1, JobId(1), Some(&backoff))?);
+            assert!(jobs.mark_failed(pathid2, JobId(2), None)?);
 
-        assert_eq!(all_jobs(&jobs)?, vec![pathid1, pathid2]);
-        assert_eq!(
-            jobs.get_at_pathid(pathid1)?,
-            Some(JobTableEntry {
-                id: JobId(1),
-                job: job1.clone(),
-                failure_count: 1,
-                backoff: Some(backoff),
-            })
-        );
-        assert_eq!(
-            jobs.get_at_pathid(pathid2)?,
-            Some(JobTableEntry {
-                id: JobId(2),
-                job: job2.clone(),
-                failure_count: 1,
-                backoff: None,
-            })
-        );
+            assert_eq!(all_jobs(&jobs)?, vec![pathid1, pathid2]);
+            assert_eq!(
+                jobs.get_at_pathid(pathid1)?,
+                Some(JobTableEntry {
+                    id: JobId(1),
+                    job: job1.clone(),
+                    failure_count: 1,
+                    backoff: Some(backoff),
+                })
+            );
+            assert_eq!(
+                jobs.get_at_pathid(pathid2)?,
+                Some(JobTableEntry {
+                    id: JobId(2),
+                    job: job2.clone(),
+                    failure_count: 1,
+                    backoff: None,
+                })
+            );
+        }
 
-        assert!(jobs.mark_done(&mut txn.write_tree()?, pathid1, JobId(1))?);
+        fixture.complete_download(&txn, &path1)?;
+        assert!(fixture.call_mark_done(&txn, pathid1, JobId(1))?);
+        let jobs = txn.read_jobs()?;
         assert_eq!(jobs.get_at_pathid(pathid1)?, None);
         assert_eq!(all_jobs(&jobs)?, vec![pathid2]);
         assert_eq!(
