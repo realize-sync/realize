@@ -317,38 +317,37 @@ impl SharedBlobFile {
             BlobFileState::Verified => Ok(()),
             BlobFileState::Complete => {
                 let pathid = self.pathid;
-                let db = self.db.clone();
                 let hash = if let Some(h) = self.version.indexed_hash() {
                     h.clone()
                 } else {
                     return Err(StorageError::InvalidBlobState);
                 };
-                let join_handle = tokio::task::spawn_blocking(move || {
-                    let txn = db.begin_write()?;
-                    {
-                        let mut blobs = txn.write_blobs()?;
-                        if !blobs.mark_verified(
-                            &mut txn.read_tree()?,
-                            &mut txn.write_dirty()?,
-                            pathid,
-                            &hash,
-                        )? {
-                            return Ok(());
-                        }
-                    }
-                    txn.commit()?;
-                    Ok::<_, StorageError>(())
-                });
-                guard.state = BlobFileState::Verified;
                 flush_and_sync(&mut guard).await?;
+                guard.state = BlobFileState::Verified;
                 guard.fh = UnderlyingFile::Unset; // Not needed anymore
 
-                // It's important not to wait for the block to
-                // return while holding the guard, as that would
-                // create a lock loops between self.guarded and the
-                // write transaction mutex.
+                // It's important not to wait for a write transaction
+                // while holding the guard, as that would create a
+                // lock loop between self.guarded and the write
+                // transaction mutex.
                 drop(guard);
-                join_handle.await??;
+                self.db
+                    .write_with(move |txn| {
+                        {
+                            let mut blobs = txn.write_blobs()?;
+                            if !blobs.mark_verified(
+                                &mut txn.read_tree()?,
+                                &mut txn.write_dirty()?,
+                                pathid,
+                                &hash,
+                            )? {
+                                return Ok(());
+                            }
+                        }
+                        txn.commit()?;
+                        Ok::<_, StorageError>(())
+                    })
+                    .await?;
                 Ok(())
             }
             _ => Err(StorageError::InvalidBlobState),
@@ -456,20 +455,7 @@ impl SharedBlobFile {
 
         let pathid = self.pathid;
         let ranges = guard.pending_ranges.clone();
-        let db = Arc::clone(&self.db);
         let version = self.version.clone();
-        let join_handle = tokio::task::spawn_blocking(move || {
-            let txn = db.begin_write()?;
-            txn.write_blobs()?.extend_cache_status(
-                &mut txn.read_tree()?,
-                pathid,
-                &version,
-                &ranges,
-            )?;
-            txn.commit()?;
-
-            Ok::<_, StorageError>(())
-        });
 
         let pending = std::mem::take(&mut guard.pending_ranges);
         guard.available_ranges.extend(pending);
@@ -485,12 +471,23 @@ impl SharedBlobFile {
                 .send(ReadableRange::Limited(guard.available_ranges.clone()));
         }
 
-        // It's important not to wait for the block to
-        // return while holding the guard, as that would
-        // create a lock loops between self.guarded and the
-        // write transaction mutex.
+        // It's important not to wait for a write transaction while
+        // holding the guard, as that would create a lock loop between
+        // self.guarded and the write transaction mutex.
         drop(guard);
-        join_handle.await??;
+        self.db
+            .write_with(move |txn| {
+                txn.write_blobs()?.extend_cache_status(
+                    &mut txn.read_tree()?,
+                    pathid,
+                    &version,
+                    &ranges,
+                )?;
+                txn.commit()?;
+
+                Ok::<_, StorageError>(())
+            })
+            .await?;
 
         Ok(())
     }
