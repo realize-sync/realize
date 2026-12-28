@@ -289,52 +289,58 @@ impl RealWatcherWorker {
         path: &Path,
         scan: bool,
     ) -> Result<(), anyhow::Error> {
-        let db = self.db.clone();
-        let watch_tx = watch_tx.clone();
-        let path = path.clone();
-        tokio::task::spawn_blocking(move || {
-            let mut needs_writing = false;
-            {
-                let txn = db.begin_read()?;
-                let tree = txn.read_tree()?;
-                let cache = txn.read_cache()?;
-                if !process_path_read(
-                    db.tag(),
-                    &tree,
-                    &cache,
-                    &path,
-                    scan,
-                    db.cache().exclude(),
-                    &watch_tx,
-                )? {
-                    needs_writing = true;
-                }
-            }
-            if needs_writing {
-                let txn = db.begin_write()?;
-                {
-                    let mut tree = txn.write_tree()?;
-                    let mut cache = txn.write_cache()?;
-                    let mut blobs = txn.write_blobs()?;
-                    let mut dirty = txn.write_dirty()?;
-                    let mut history = txn.write_history()?;
-                    process_path_write(
-                        &mut tree,
-                        &mut cache,
-                        &mut blobs,
-                        &mut history,
-                        &mut dirty,
-                        &db,
+        let needs_writing = self
+            .db
+            .read_with({
+                let db = Arc::clone(&self.db);
+                let watch_tx = watch_tx.clone();
+                let path = path.clone();
+                move |txn| {
+                    let tree = txn.read_tree()?;
+                    let cache = txn.read_cache()?;
+                    Ok(!process_path_read(
+                        db.tag(),
+                        &tree,
+                        &cache,
                         &path,
                         scan,
+                        db.cache().exclude(),
                         &watch_tx,
-                    )?;
+                    )?)
                 }
-                txn.commit()?;
-            }
-            Ok::<(), anyhow::Error>(())
-        })
-        .await??;
+            })
+            .await?;
+        if needs_writing {
+            self.db
+                .write_with({
+                    let db = Arc::clone(&self.db);
+                    let watch_tx = watch_tx.clone();
+                    let path = path.clone();
+                    move |txn| {
+                        {
+                            let mut tree = txn.write_tree()?;
+                            let mut cache = txn.write_cache()?;
+                            let mut blobs = txn.write_blobs()?;
+                            let mut dirty = txn.write_dirty()?;
+                            let mut history = txn.write_history()?;
+                            process_path_write(
+                                &mut tree,
+                                &mut cache,
+                                &mut blobs,
+                                &mut history,
+                                &mut dirty,
+                                &db,
+                                &path,
+                                scan,
+                                &watch_tx,
+                            )?;
+                        }
+                        txn.commit()?;
+                        Ok::<(), StorageError>(())
+                    }
+                })
+                .await?;
+        }
         Ok(())
     }
 }
@@ -515,7 +521,7 @@ fn process_path_read(
     scan: bool,
     exclude: &PathSet,
     tx: &mpsc::Sender<FsEvent>,
-) -> anyhow::Result<bool> {
+) -> Result<bool, StorageError> {
     let metadata = fs_utils::metadata_no_symlink_blocking(cache.datadir(), &path).ok();
     let realpath = path.within(cache.datadir());
     let fs_status = FsNodeStatus::new_blocking(&realpath, metadata.as_ref());
@@ -550,7 +556,7 @@ fn process_path_write(
     path: &Path,
     scan: bool,
     tx: &mpsc::Sender<FsEvent>,
-) -> anyhow::Result<()> {
+) -> Result<(), StorageError> {
     let metadata = fs_utils::metadata_no_symlink_blocking(cache.datadir(), &path).ok();
     let realpath = path.within(cache.datadir());
     let fs_status = FsNodeStatus::new_blocking(&realpath, metadata.as_ref());
@@ -606,7 +612,7 @@ fn process_dir_content(
     path: &Path,
     scan: bool,
     tx: &mpsc::Sender<FsEvent>,
-) -> Result<(), anyhow::Error> {
+) -> Result<(), StorageError> {
     if scan {
         scan_dir_content(tag, tree, cache, path, tx)
     } else {
@@ -620,7 +626,7 @@ fn process_dir_content_diff(
     cache: &impl CacheReadOperations,
     path: &Path,
     tx: &mpsc::Sender<FsEvent>,
-) -> Result<(), anyhow::Error> {
+) -> Result<(), StorageError> {
     let cached = cached_dir_content(tree, cache, path)?;
     let real = fs_dir_content(&path.within(cache.datadir()))?;
 
@@ -654,7 +660,7 @@ fn scan_dir_content(
     cache: &impl CacheReadOperations,
     path: &Path,
     tx: &mpsc::Sender<FsEvent>,
-) -> Result<(), anyhow::Error> {
+) -> Result<(), StorageError> {
     let cached = cached_dir_content(tree, cache, path)?;
     let real = fs_dir_content(&path.within(cache.datadir()))?;
     let to_process = cached

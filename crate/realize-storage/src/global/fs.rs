@@ -268,12 +268,9 @@ impl Filesystem {
         self: &Arc<Self>,
         loc: L,
     ) -> Result<(Inode, crate::arena::types::Metadata), StorageError> {
-        let loc = loc.into();
-        let this = Arc::clone(self);
-
-        task::spawn_blocking(move || match this.resolve_loc(loc)? {
+        match self.resolve_loc(loc)? {
             ResolvedLoc::InArena(fs, prefix, loc) => {
-                let (inode, metadata) = fs.lookup(loc)?;
+                let (inode, metadata) = fs.lookup(loc).await?;
 
                 Ok((inode.to_inode(prefix), metadata))
             }
@@ -282,8 +279,7 @@ impl Filesystem {
                 inode,
                 crate::arena::types::Metadata::Dir(DirMetadata::readonly(entry.mtime)),
             )),
-        })
-        .await?
+        }
     }
 
     /// Return the mtime of the directory.
@@ -291,25 +287,20 @@ impl Filesystem {
         self: &Arc<Self>,
         loc: L,
     ) -> Result<DirMetadata, StorageError> {
-        let loc = loc.into();
-        let this = Arc::clone(self);
-
-        task::spawn_blocking(move || match this.resolve_loc(loc)? {
-            ResolvedLoc::InArena(fs, _, loc) => fs.dir_metadata(loc),
+        match self.resolve_loc(loc)? {
+            ResolvedLoc::InArena(fs, _, loc) => fs.dir_metadata(loc).await,
             ResolvedLoc::Global(None) => Err(StorageError::NotFound),
             ResolvedLoc::Global(Some((_, entry))) => Ok(DirMetadata::readonly(entry.mtime)),
-        })
-        .await?
+        }
     }
 
     pub async fn readdir<L: Into<FsLoc>>(
         self: &Arc<Self>,
         loc: L,
     ) -> Result<Vec<(String, Inode, crate::arena::types::Metadata)>, StorageError> {
-        let loc = loc.into();
         match self.resolve_loc(loc)? {
             ResolvedLoc::InArena(fs, prefix, loc) => {
-                let vec = task::spawn_blocking(move || fs.readdir(loc)).await??;
+                let vec = fs.readdir(loc).await?;
                 Ok(vec
                     .into_iter()
                     .map(|(n, inode, m)| (n, inode.to_inode(prefix), m))
@@ -336,12 +327,8 @@ impl Filesystem {
         peer: Peer,
         notification: Notification,
     ) -> Result<(), StorageError> {
-        let this = Arc::clone(self);
-        task::spawn_blocking(move || {
-            let fs = this.arena_fs(notification.arena())?;
-            fs.update(peer, notification)
-        })
-        .await?
+        let fs = self.arena_fs(notification.arena())?;
+        fs.update(peer, notification).await
     }
     /// Return a [Progress] instance that represents how up-to-date
     /// the information in the database is for that peer and arena.
@@ -352,12 +339,8 @@ impl Filesystem {
         peer: Peer,
         arena: Arena,
     ) -> Result<Option<Progress>, StorageError> {
-        let this = Arc::clone(self);
-        task::spawn_blocking(move || {
-            let fs = this.arena_fs(arena)?;
-            fs.peer_progress(peer)
-        })
-        .await?
+        let fs = self.arena_fs(arena)?;
+        fs.peer_progress(peer).await
     }
 
     /// Specifies the type of file (local or remote) and its cache status.
@@ -365,14 +348,8 @@ impl Filesystem {
         self: &Arc<Self>,
         loc: L,
     ) -> Result<FileRealm, StorageError> {
-        let loc = loc.into();
-        let this = Arc::clone(self);
-
-        task::spawn_blocking(move || {
-            let (fs, _, loc) = this.resolve_arena_loc(loc)?;
-            fs.file_realm(loc)
-        })
-        .await?
+        let (fs, _, loc) = self.resolve_arena_loc(loc)?;
+        fs.file_realm(loc).await
     }
 
     /// Get hold of the file content.
@@ -390,59 +367,40 @@ impl Filesystem {
         self: &Arc<Self>,
         loc: L,
     ) -> Result<FileContent, StorageError> {
-        let loc = loc.into();
-        let this = Arc::clone(self);
-
-        task::spawn_blocking(move || {
-            let (fs, _, loc) = this.resolve_arena_loc(loc)?;
-            fs.file_content(loc)
-        })
-        .await?
+        let (fs, _, loc) = self.resolve_arena_loc(loc)?;
+        fs.file_content(loc).await
     }
 
     pub async fn file_metadata<L: Into<FsLoc>>(
         self: &Arc<Self>,
         loc: L,
     ) -> Result<FileMetadata, StorageError> {
-        let loc = loc.into();
-        let this = Arc::clone(self);
-
-        task::spawn_blocking(move || {
-            let (fs, _, loc) = this.resolve_arena_loc(loc)?;
-            fs.file_metadata(loc)
-        })
-        .await?
+        let (fs, _, loc) = self.resolve_arena_loc(loc)?;
+        fs.file_metadata(loc).await
     }
 
     pub async fn metadata<L: Into<FsLoc>>(
         self: &Arc<Self>,
         loc: L,
     ) -> Result<crate::arena::types::Metadata, StorageError> {
-        let loc = loc.into();
-        let this = Arc::clone(self);
-
-        task::spawn_blocking(move || match this.resolve_loc(loc)? {
-            ResolvedLoc::InArena(fs, _, loc) => fs.metadata(loc),
+        match self.resolve_loc(loc)? {
+            ResolvedLoc::InArena(fs, _, loc) => fs.metadata(loc).await,
             ResolvedLoc::Global(None) => Err(StorageError::NotFound),
             ResolvedLoc::Global(Some((_, entry))) => Ok(crate::arena::types::Metadata::Dir(
                 DirMetadata::readonly(entry.mtime),
             )),
-        })
-        .await?
+        }
     }
 
     pub async fn list_xattrs<L: Into<FsLoc>>(
         self: &Arc<Self>,
         loc: L,
     ) -> Result<Vec<&'static str>, StorageError> {
-        let loc = loc.into();
-        let this = Arc::clone(self);
-        task::spawn_blocking(move || match this.resolve_loc(loc)? {
-            ResolvedLoc::InArena(fs, _, loc) => fs.list_xattrs(loc),
+        match self.resolve_loc(loc)? {
+            ResolvedLoc::InArena(fs, _, loc) => fs.list_xattrs(loc).await,
             ResolvedLoc::Global(None) => Err(StorageError::NotFound),
             ResolvedLoc::Global(Some(_)) => Ok(vec![]),
-        })
-        .await?
+        }
     }
 
     pub async fn get_xattr<L: Into<FsLoc>>(
@@ -450,15 +408,11 @@ impl Filesystem {
         loc: L,
         xattr: &str,
     ) -> Result<String, StorageError> {
-        let loc = loc.into();
-        let this = Arc::clone(self);
-        let xattr = xattr.to_string();
-        task::spawn_blocking(move || match this.resolve_loc(loc)? {
-            ResolvedLoc::InArena(fs, _, loc) => fs.get_xattr(loc, &xattr),
+        match self.resolve_loc(loc)? {
+            ResolvedLoc::InArena(fs, _, loc) => fs.get_xattr(loc, xattr).await,
             ResolvedLoc::Global(None) => Err(StorageError::NotFound),
             ResolvedLoc::Global(Some(_)) => Err(StorageError::NoSuchAttribute),
-        })
-        .await?
+        }
     }
 
     pub async fn set_xattr<L: Into<FsLoc>>(
@@ -467,28 +421,19 @@ impl Filesystem {
         xattr: &str,
         value: Cow<'_, str>,
     ) -> Result<(), StorageError> {
-        let loc = loc.into();
-        let this = Arc::clone(self);
-        let xattr = xattr.to_string();
-        let value = value.into_owned();
-        task::spawn_blocking(move || match this.resolve_loc(loc)? {
-            ResolvedLoc::InArena(fs, _, loc) => fs.set_xattr(loc, &xattr, value.into()),
+        match self.resolve_loc(loc)? {
+            ResolvedLoc::InArena(fs, _, loc) => fs.set_xattr(loc, xattr, value).await,
             ResolvedLoc::Global(None) => Err(StorageError::NotFound),
             ResolvedLoc::Global(Some(_)) => Err(StorageError::NoSuchAttribute),
-        })
-        .await?
+        }
     }
 
     pub async fn unlink<L: Into<FsLoc>>(self: &Arc<Self>, loc: L) -> Result<(), StorageError> {
-        let loc = loc.into();
-        let this = Arc::clone(self);
-
-        task::spawn_blocking(move || match this.resolve_loc(loc)? {
-            ResolvedLoc::InArena(fs, _, loc) => fs.unlink(loc),
+        match self.resolve_loc(loc)? {
+            ResolvedLoc::InArena(fs, _, loc) => fs.unlink(loc).await,
             ResolvedLoc::Global(None) => Err(StorageError::NotFound),
             ResolvedLoc::Global(Some(_)) => Err(StorageError::IsADirectory),
-        })
-        .await?
+        }
     }
 
     pub async fn branch<L1: Into<FsLoc>, L2: Into<FsLoc>>(
@@ -496,28 +441,21 @@ impl Filesystem {
         source: L1,
         dest: L2,
     ) -> Result<(Inode, FileMetadata), StorageError> {
-        let source = source.into();
-        let dest = dest.into();
-        let this = Arc::clone(self);
-
-        task::spawn_blocking(
-            move || match (this.resolve_loc(source)?, this.resolve_loc(dest)?) {
-                (
-                    ResolvedLoc::InArena(source_fs, prefix, source),
-                    ResolvedLoc::InArena(dest_fs, _, dest),
-                ) => {
-                    if source_fs.arena() != dest_fs.arena() {
-                        return Err(StorageError::CrossesDevices);
-                    }
-                    let (inode, m) = source_fs.branch(source, dest)?;
-
-                    Ok((inode.to_inode(prefix), m))
+        match (self.resolve_loc(source)?, self.resolve_loc(dest)?) {
+            (
+                ResolvedLoc::InArena(source_fs, prefix, source),
+                ResolvedLoc::InArena(dest_fs, _, dest),
+            ) => {
+                if source_fs.arena() != dest_fs.arena() {
+                    return Err(StorageError::CrossesDevices);
                 }
-                (ResolvedLoc::Global(_), ResolvedLoc::Global(_)) => Err(StorageError::IsADirectory),
-                (_, _) => Err(StorageError::CrossesDevices),
-            },
-        )
-        .await?
+                let (inode, m) = source_fs.branch(source, dest).await?;
+
+                Ok((inode.to_inode(prefix), m))
+            }
+            (ResolvedLoc::Global(_), ResolvedLoc::Global(_)) => Err(StorageError::IsADirectory),
+            (_, _) => Err(StorageError::CrossesDevices),
+        }
     }
 
     pub async fn rename<L1: Into<FsLoc>, L2: Into<FsLoc>>(
@@ -526,26 +464,19 @@ impl Filesystem {
         dest: L2,
         noreplace: bool,
     ) -> Result<(), StorageError> {
-        let source = source.into();
-        let dest = dest.into();
-        let this = Arc::clone(self);
-
-        task::spawn_blocking(
-            move || match (this.resolve_loc(source)?, this.resolve_loc(dest)?) {
-                (
-                    ResolvedLoc::InArena(source_fs, _, source),
-                    ResolvedLoc::InArena(dest_fs, _, dest),
-                ) => {
-                    if source_fs.arena() != dest_fs.arena() {
-                        return Err(StorageError::CrossesDevices);
-                    }
-                    source_fs.rename(source, dest, noreplace)
+        match (self.resolve_loc(source)?, self.resolve_loc(dest)?) {
+            (
+                ResolvedLoc::InArena(source_fs, _, source),
+                ResolvedLoc::InArena(dest_fs, _, dest),
+            ) => {
+                if source_fs.arena() != dest_fs.arena() {
+                    return Err(StorageError::CrossesDevices);
                 }
-                (ResolvedLoc::Global(_), ResolvedLoc::Global(_)) => Err(StorageError::IsADirectory),
-                (_, _) => Err(StorageError::CrossesDevices),
-            },
-        )
-        .await?
+                source_fs.rename(source, dest, noreplace).await
+            }
+            (ResolvedLoc::Global(_), ResolvedLoc::Global(_)) => Err(StorageError::IsADirectory),
+            (_, _) => Err(StorageError::CrossesDevices),
+        }
     }
 
     /// Create a directory at the given path in the specified arena.
@@ -553,30 +484,16 @@ impl Filesystem {
         self: &Arc<Self>,
         loc: L,
     ) -> Result<(Inode, DirMetadata), StorageError> {
-        let loc = loc.into();
-        let this = Arc::clone(self);
+        let (fs, prefix, loc) = self.resolve_arena_loc(loc)?;
+        let (inode, m) = fs.mkdir(loc).await?;
 
-        task::spawn_blocking(move || {
-            let (fs, prefix, loc) = this.resolve_arena_loc(loc)?;
-
-            let (inode, m) = fs.mkdir(loc)?;
-
-            Ok((inode.to_inode(prefix), m))
-        })
-        .await?
+        Ok((inode.to_inode(prefix), m))
     }
 
     /// Remove an empty directory at the given path in the specified arena.
     pub async fn rmdir<L: Into<FsLoc>>(self: &Arc<Self>, loc: L) -> Result<(), StorageError> {
-        let loc = loc.into();
-        let this = Arc::clone(self);
-
-        task::spawn_blocking(move || {
-            let (fs, _, loc) = this.resolve_arena_loc(loc)?;
-
-            fs.rmdir(loc)
-        })
-        .await?
+        let (fs, _, loc) = self.resolve_arena_loc(loc)?;
+        fs.rmdir(loc).await
     }
 
     /// Create a file at the given path in the specified arena with the given options.
@@ -585,17 +502,10 @@ impl Filesystem {
         options: tokio::fs::OpenOptions,
         loc: L,
     ) -> Result<(Inode, tokio::fs::File), StorageError> {
-        let loc = loc.into();
-        let this = Arc::clone(self);
+        let (fs, prefix, loc) = self.resolve_arena_loc(loc)?;
+        let (inode, file) = fs.create(options, loc).await?;
 
-        task::spawn_blocking(move || {
-            let (fs, prefix, loc) = this.resolve_arena_loc(loc)?;
-
-            let (inode, file) = fs.create(options, loc)?;
-
-            Ok((inode.to_inode(prefix), file))
-        })
-        .await?
+        Ok((inode.to_inode(prefix), file))
     }
 
     /// Delete cached data, but keep protected file data.
@@ -603,18 +513,15 @@ impl Filesystem {
     /// If an arena is specified, the call only affects that arena,
     /// otherwise archived files of all arenas are deleted.
     pub async fn empty_cache(self: &Arc<Self>, arena: Option<Arena>) -> Result<(), StorageError> {
-        let this = Arc::clone(self);
-
-        task::spawn_blocking(move || match arena {
-            Some(arena) => this.arena_fs(arena)?.empty_cache(),
+        match arena {
+            Some(arena) => self.arena_fs(arena)?.empty_cache().await,
             None => {
-                for fs in this.all_fs() {
-                    fs.empty_cache()?;
+                for fs in self.all_fs() {
+                    fs.empty_cache().await?;
                 }
                 Ok(())
             }
-        })
-        .await?
+        }
     }
 
     /// Delete archived files.
@@ -622,18 +529,15 @@ impl Filesystem {
     /// If an arena is specified, the call only affects that arena,
     /// otherwise archived files of all arenas are deleted.
     pub async fn empty_trash(self: &Arc<Self>, arena: Option<Arena>) -> Result<(), StorageError> {
-        let this = Arc::clone(self);
-
-        task::spawn_blocking(move || match arena {
-            Some(arena) => this.arena_fs(arena)?.empty_trash(),
+        match arena {
+            Some(arena) => self.arena_fs(arena)?.empty_trash().await,
             None => {
-                for fs in this.all_fs() {
-                    fs.empty_trash()?;
+                for fs in self.all_fs() {
+                    fs.empty_trash().await?;
                 }
                 Ok(())
             }
-        })
-        .await?
+        }
     }
 
     fn all_fs(&self) -> Vec<Arc<ArenaFilesystem>> {

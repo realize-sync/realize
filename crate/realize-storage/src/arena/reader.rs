@@ -4,37 +4,38 @@ use super::db::ArenaDatabase;
 use crate::StorageError;
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncSeekExt};
-use tokio::task;
 
 pub(crate) async fn open(
     db: &Arc<ArenaDatabase>,
     path: &realize_types::Path,
 ) -> Result<impl AsyncRead + AsyncSeekExt + use<>, StorageError> {
-    let db = Arc::clone(db);
     let path = path.clone();
 
-    let fh = task::spawn_blocking(move || {
-        let txn = db.begin_read()?;
-        let cache = txn.read_cache()?;
-        let tree = txn.read_tree()?;
+    let fh = db
+        .read_with({
+            let db = Arc::clone(db);
+            move |txn| {
+                let cache = txn.read_cache()?;
+                let tree = txn.read_tree()?;
 
-        let realpath = if cache.indexed(&tree, &path)?.is_some() {
-            path.within(db.cache().datadir())
-        } else {
-            // Look for an archived blob. Doing this avoids race
-            // conditions in the cases where the requested file has
-            // just been deleted and the peer isn't aware of it.
-            let blobs = txn.read_blobs()?;
-            if let Some(info) = blobs.most_recent_archive(&tree, &path)? {
-                db.blobs().blob_path(info.blobid)
-            } else {
-                return Err(StorageError::NotFound);
+                let realpath = if cache.indexed(&tree, &path)?.is_some() {
+                    path.within(db.cache().datadir())
+                } else {
+                    // Look for an archived blob. Doing this avoids race
+                    // conditions in the cases where the requested file has
+                    // just been deleted and the peer isn't aware of it.
+                    let blobs = txn.read_blobs()?;
+                    if let Some(info) = blobs.most_recent_archive(&tree, &path)? {
+                        db.blobs().blob_path(info.blobid)
+                    } else {
+                        return Err(StorageError::NotFound);
+                    }
+                };
+
+                Ok(std::fs::File::open(realpath)?)
             }
-        };
-
-        Ok::<_, StorageError>(std::fs::File::open(realpath)?)
-    })
-    .await??;
+        })
+        .await?;
 
     Ok(tokio::fs::File::from_std(fh))
 }
