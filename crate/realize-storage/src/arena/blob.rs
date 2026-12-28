@@ -57,11 +57,9 @@ pub(crate) async fn mark_accessed_loop(
                 queue.push(pathid, Reverse(Instant::now()));
             }
             _ = tokio::time::sleep(cooldown), if !queue.is_empty() => {
-                let db = Arc::clone(&db);
                 let mut queue = std::mem::take(&mut queue);
                 // This is all best effort.
-                let _ = tokio::task::spawn_blocking(move || {
-                    let txn = db.begin_write()?;
+                let _ = db.write_with(move |txn| {
                     {
                         let mut blobs = txn.write_blobs()?;
                         while let Some((blobid, _)) = queue.pop() {
@@ -1550,21 +1548,19 @@ impl Blob {
     /// Returns None if the data isn't available from
     /// any remote peers. The returned [FileAvailability] is guaranteed to have at least one peer.
     pub async fn remote_availability(&self) -> Result<Option<RemoteAvailability>, StorageError> {
-        let db = Arc::clone(&self.db);
         let pathid = self.info.blobid.pathid();
         let hash = if let Some(h) = self.info.version.indexed_hash() {
             h.clone()
         } else {
             return Ok(None);
         };
-
-        tokio::task::spawn_blocking(move || {
-            let txn = db.begin_read()?;
-
-            txn.read_cache()?
-                .remote_availability(&txn.read_tree()?, pathid, &hash)
-        })
-        .await?
+        self.db
+            .read_with(move |txn| {
+                Ok(txn
+                    .read_cache()?
+                    .remote_availability(&txn.read_tree()?, pathid, &hash))
+            })
+            .await?
     }
 
     /// Get the version of the corresponding file.
@@ -1651,8 +1647,7 @@ impl Blob {
         let file_path = self.shared.path().to_path_buf();
 
         // Realize the blob in the database, then move the file.
-        tokio::task::spawn_blocking(move || {
-            let txn = db.begin_write()?;
+        db.write_with(move |txn| {
             if !file_id.matches(file_path.metadata()) {
                 // The file has changed, so it can't be really
                 // realized anymore. Just return the file as direct
@@ -1690,9 +1685,9 @@ impl Blob {
                 return Err(err);
             }
 
-            Ok(())
+            Ok::<(), StorageError>(())
         })
-        .await??;
+        .await?;
 
         Ok(file)
     }
@@ -2826,23 +2821,24 @@ mod tests {
         blob.update_db().await?;
 
         let blobid = blob.info.blobid;
-        tokio::task::spawn_blocking(move || {
-            let txn = fixture.begin_write()?;
-            {
-                let mut tree = txn.write_tree()?;
-                let mut blobs = txn.write_blobs()?;
+        fixture
+            .db
+            .write_with(move |txn| {
+                {
+                    let mut tree = txn.write_tree()?;
+                    let mut blobs = txn.write_blobs()?;
 
-                assert!(blobs.disk_usage()?.total > 0);
+                    assert!(blobs.disk_usage()?.total > 0);
 
-                blobs.delete(&mut tree, blobid)?;
+                    blobs.delete(&mut tree, blobid)?;
 
-                assert_eq!(0, blobs.disk_usage()?.total);
-            }
-            txn.commit()?;
+                    assert_eq!(0, blobs.disk_usage()?.total);
+                }
+                txn.commit()?;
 
-            Ok::<_, anyhow::Error>(())
-        })
-        .await??;
+                Ok::<_, anyhow::Error>(())
+            })
+            .await?;
 
         Ok(())
     }
@@ -3830,11 +3826,9 @@ mod tests {
         );
         let blobid = blob.info.blobid;
 
-        tokio::task::spawn_blocking({
-            let db = Arc::clone(&fixture.db);
-
-            move || {
-                let txn = db.begin_write()?;
+        fixture
+            .db
+            .write_with(move |txn| {
                 {
                     let mut tree = txn.write_tree()?;
                     let mut blobs = txn.write_blobs()?;
@@ -3844,9 +3838,8 @@ mod tests {
                 txn.commit()?;
 
                 Ok::<_, anyhow::Error>(())
-            }
-        })
-        .await??;
+            })
+            .await?;
         // Open handles are still usable
         assert_eq!(
             Some(CacheStatus::Partial(6, ByteRanges::single(0, 3))),
@@ -3903,11 +3896,9 @@ mod tests {
 
         let mut blob = Blob::open(&fixture.db, &path)?;
         let blobid = blob.info.blobid;
-        tokio::task::spawn_blocking({
-            let db = Arc::clone(&fixture.db);
-
-            move || {
-                let txn = db.begin_write()?;
+        fixture
+            .db
+            .write_with(move |txn| {
                 {
                     let mut tree = txn.write_tree()?;
                     let mut blobs = txn.write_blobs()?;
@@ -3917,9 +3908,8 @@ mod tests {
                 txn.commit()?;
 
                 Ok::<_, anyhow::Error>(())
-            }
-        })
-        .await??;
+            })
+            .await?;
 
         // Open handles are still usable
         assert_eq!(
