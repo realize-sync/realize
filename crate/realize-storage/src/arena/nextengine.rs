@@ -393,7 +393,7 @@ async fn scan_jobs(
     let all_jobs = db
         .read_with(|txn| txn.read_jobs()?.all_jobs().collect::<Result<Vec<_>, _>>())
         .await?;
-    for pathid in &all_jobs {
+    for (pathid, _) in &all_jobs {
         existing.remove(pathid);
     }
 
@@ -410,7 +410,7 @@ async fn scan_jobs(
     }
 
     // These pathids need to be checked.
-    for pathid in all_jobs {
+    for (pathid, _) in all_jobs {
         if tx.send(JobLoopEvent::ScheduleJob(pathid)).await.is_err() {
             // tx was closed. There's nothing to do anymore
             return Ok(());
@@ -654,9 +654,13 @@ mod tests {
             Ok(txn.read_jobs()?.get_at_pathid(pathid)?)
         }
 
-        fn all_jobs(&self) -> anyhow::Result<Vec<PathId>> {
+        fn all_job_ids(&self) -> anyhow::Result<Vec<PathId>> {
             let txn = self.db.begin_read()?;
-            let jobs: Result<Vec<_>, _> = txn.read_jobs()?.all_jobs().collect();
+            let jobs: Result<Vec<_>, _> = txn
+                .read_jobs()?
+                .all_jobs()
+                .map(|r| r.map(|(k, _)| k))
+                .collect();
             Ok(jobs?)
         }
 
@@ -721,7 +725,7 @@ mod tests {
             processed
         );
         fixture
-            .wait_until(|| Ok(fixture.all_jobs()?.is_empty()))
+            .wait_until(|| Ok(fixture.all_job_ids()?.is_empty()))
             .await?;
 
         handle.stop().await?;
@@ -1291,7 +1295,7 @@ mod tests {
         fixture
             .wait_until(|| {
                 Ok(fixture.get_job(added_pathid)?.is_none()
-                    && fixture.all_jobs()?.is_empty()
+                    && fixture.all_job_ids()?.is_empty()
                     && Arc::strong_count(&engine) == 2)
             })
             .await?;

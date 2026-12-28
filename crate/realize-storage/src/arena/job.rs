@@ -114,7 +114,7 @@ pub(crate) trait JobReadOperations {
     fn get_at_pathid(&self, pathid: PathId) -> Result<Option<JobTableEntry>, StorageError>;
 
     /// Return the pathid of all existing jobs
-    fn all_jobs(&self) -> impl Iterator<Item = Result<PathId, StorageError>>;
+    fn all_jobs(&self) -> impl Iterator<Item = Result<(PathId, JobTableEntry), StorageError>>;
 }
 
 impl<JT> JobReadOperations for ReadableOpenJob<JT>
@@ -125,7 +125,7 @@ where
         get_at_pathid(&self.job_table, pathid)
     }
 
-    fn all_jobs(&self) -> impl Iterator<Item = Result<PathId, StorageError>> {
+    fn all_jobs(&self) -> impl Iterator<Item = Result<(PathId, JobTableEntry), StorageError>> {
         AllJobsIterator::new(&self.job_table)
     }
 }
@@ -135,7 +135,7 @@ impl<'a> JobReadOperations for WritableOpenJob<'a> {
         get_at_pathid(&self.job_table, pathid)
     }
 
-    fn all_jobs(&self) -> impl Iterator<Item = Result<PathId, StorageError>> {
+    fn all_jobs(&self) -> impl Iterator<Item = Result<(PathId, JobTableEntry), StorageError>> {
         AllJobsIterator::new(&self.job_table)
     }
 }
@@ -369,7 +369,7 @@ impl<'a> AllJobsIterator<'a> {
 }
 
 impl<'a> Iterator for AllJobsIterator<'a> {
-    type Item = Result<PathId, StorageError>;
+    type Item = Result<(PathId, JobTableEntry), StorageError>;
 
     fn next(&mut self) -> Option<Self::Item> {
         match &mut self.iter {
@@ -378,7 +378,11 @@ impl<'a> Iterator for AllJobsIterator<'a> {
             Some(Ok(range)) => match range.next() {
                 None => None,
                 Some(Err(err)) => Some(Err(err.into())),
-                Some(Ok((key, _))) => Some(Ok(key.value())),
+                Some(Ok((key, value))) => {
+                    let pathid = key.value();
+                    let entry = value.value().parse().map_err(|e| e.into());
+                    Some(entry.map(|e| (pathid, e)))
+                }
             },
         }
     }
@@ -414,7 +418,13 @@ mod tests {
         StorageJob::External(Job::Download(path.clone(), hash))
     }
 
-    fn all_jobs(jobs: &impl JobReadOperations) -> Result<Vec<PathId>, StorageError> {
+    fn all_job_ids(jobs: &impl JobReadOperations) -> Result<Vec<PathId>, StorageError> {
+        jobs.all_jobs().map(|r| r.map(|(k, _)| k)).collect()
+    }
+
+    fn all_jobs(
+        jobs: &impl JobReadOperations,
+    ) -> Result<Vec<(PathId, JobTableEntry)>, StorageError> {
         jobs.all_jobs().collect()
     }
 
@@ -681,17 +691,17 @@ mod tests {
 
         let read_txn = fixture.db.begin_read()?;
         let read_jobs = read_txn.read_jobs()?;
-        assert_eq!(all_jobs(&read_jobs)?, vec![]);
+        assert_eq!(all_job_ids(&read_jobs)?, vec![]);
         drop(read_jobs);
         drop(read_txn);
 
         let write_txn = fixture.db.begin_write()?;
         let read_jobs = write_txn.read_jobs()?;
-        assert_eq!(all_jobs(&read_jobs)?, vec![]);
+        assert_eq!(all_job_ids(&read_jobs)?, vec![]);
         drop(read_jobs);
 
         let write_jobs = write_txn.write_jobs()?;
-        assert_eq!(all_jobs(&write_jobs)?, vec![]);
+        assert_eq!(all_job_ids(&write_jobs)?, vec![]);
 
         Ok(())
     }
@@ -708,7 +718,16 @@ mod tests {
         fixture.call_setup(&txn, &path1)?;
         fixture.call_setup(&txn, &path2)?;
 
-        let expected = vec![pathid1, pathid2];
+        let expected = vec![
+            (
+                pathid1,
+                JobTableEntry::new(JobId(1), download_job(&path1, VERSION_1)),
+            ),
+            (
+                pathid2,
+                JobTableEntry::new(JobId(2), download_job(&path2, VERSION_1)),
+            ),
+        ];
 
         // Check via WritableOpenJob
         {
@@ -753,7 +772,7 @@ mod tests {
 
         assert!(fixture.call_mark_done(&txn, pathid, JobId(1))?);
         assert_eq!(txn.read_jobs()?.get(&txn.read_tree()?, &path)?, None);
-        assert_eq!(all_jobs(&txn.read_jobs()?)?, vec![]);
+        assert_eq!(all_job_ids(&txn.read_jobs()?)?, vec![]);
 
         // Marking done again should return false.
         assert!(!fixture.call_mark_done(&txn, pathid, JobId(1))?);
@@ -788,7 +807,7 @@ mod tests {
                 backoff: None,
             })
         );
-        assert_eq!(all_jobs(&txn.read_jobs()?)?, vec![pathid]);
+        assert_eq!(all_job_ids(&txn.read_jobs()?)?, vec![pathid]);
         txn.commit()?;
         assert!(sub.is_empty());
 
@@ -845,7 +864,7 @@ mod tests {
                 }
             ))
         );
-        assert_eq!(all_jobs(&txn.read_jobs()?)?, vec![pathid]);
+        assert_eq!(all_job_ids(&txn.read_jobs()?)?, vec![pathid]);
 
         txn.commit()?;
         assert_eq!(JobEvent::Created(pathid), sub.blocking_recv()?);
@@ -986,7 +1005,7 @@ mod tests {
                 backoff: None,
             })
         );
-        assert_eq!(all_jobs(&jobs)?, vec![pathid]);
+        assert_eq!(all_job_ids(&jobs)?, vec![pathid]);
 
         Ok(())
     }
@@ -1029,7 +1048,7 @@ mod tests {
 
         {
             let mut jobs = txn.write_jobs()?;
-            assert_eq!(all_jobs(&jobs)?, vec![pathid]);
+            assert_eq!(all_job_ids(&jobs)?, vec![pathid]);
 
             let backoff = UnixTime::from_secs(1000);
             assert!(jobs.mark_failed(pathid, JobId(1), Some(&backoff))?);
@@ -1047,7 +1066,7 @@ mod tests {
         fixture.complete_download(&txn, &path)?;
         assert!(fixture.call_mark_done(&txn, pathid, JobId(1))?);
         assert_eq!(txn.read_jobs()?.get(&txn.read_tree()?, &path)?, None);
-        assert_eq!(all_jobs(&txn.read_jobs()?)?, vec![]);
+        assert_eq!(all_job_ids(&txn.read_jobs()?)?, vec![]);
 
         Ok(())
     }
@@ -1073,7 +1092,7 @@ mod tests {
             assert!(jobs.mark_failed(pathid1, JobId(1), Some(&backoff))?);
             assert!(jobs.mark_failed(pathid2, JobId(2), None)?);
 
-            assert_eq!(all_jobs(&jobs)?, vec![pathid1, pathid2]);
+            assert_eq!(all_job_ids(&jobs)?, vec![pathid1, pathid2]);
             assert_eq!(
                 jobs.get_at_pathid(pathid1)?,
                 Some(JobTableEntry {
@@ -1098,7 +1117,7 @@ mod tests {
         assert!(fixture.call_mark_done(&txn, pathid1, JobId(1))?);
         let jobs = txn.read_jobs()?;
         assert_eq!(jobs.get_at_pathid(pathid1)?, None);
-        assert_eq!(all_jobs(&jobs)?, vec![pathid2]);
+        assert_eq!(all_job_ids(&jobs)?, vec![pathid2]);
         assert_eq!(
             jobs.get_at_pathid(pathid2)?,
             Some(JobTableEntry {
