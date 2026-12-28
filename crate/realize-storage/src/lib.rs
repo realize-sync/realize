@@ -178,7 +178,7 @@ impl Storage {
         mark: Mark,
     ) -> Result<(), StorageError> {
         let db = self.arena_db(arena)?;
-        task::spawn_blocking(move || arena::mark::set_arena_mark(&db, mark)).await?
+        arena::mark::set_arena_mark_async(&db, mark).await
     }
 
     /// Set the default mark for the files in the given arena.
@@ -189,8 +189,7 @@ impl Storage {
         mark: Mark,
     ) -> Result<(), StorageError> {
         let db = self.arena_db(arena)?;
-        let path = path.clone();
-        task::spawn_blocking(move || arena::mark::set(&db, &path, mark)).await?
+        arena::mark::set_async(&db, path, mark).await
     }
 
     /// Get the mark for a specific path in the given arena.
@@ -200,14 +199,13 @@ impl Storage {
         path: &Path,
     ) -> Result<Mark, StorageError> {
         let db = self.arena_db(arena)?;
-        let path = path.clone();
-        task::spawn_blocking(move || arena::mark::get(&db, &path)).await?
+        arena::mark::get_async(&db, path).await
     }
 
     /// Get the default mark for the files in the given arena.
     pub async fn get_arena_mark(self: &Arc<Self>, arena: Arena) -> Result<Mark, StorageError> {
         let db = self.arena_db(arena)?;
-        task::spawn_blocking(move || arena::mark::get_arena_mark(&db)).await?
+        arena::mark::get_arena_mark_async(&db).await
     }
 
     /// Get a reader on the given file, if possible.

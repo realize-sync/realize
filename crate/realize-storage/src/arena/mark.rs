@@ -20,6 +20,16 @@ pub(crate) fn get<'a, L: Into<TreeLoc<'a>>>(
 
     txn.read_marks()?.get(&txn.read_tree()?, loc)
 }
+
+pub(crate) async fn get_async<'a, L: Into<TreeLoc<'a>>>(
+    db: &Arc<ArenaDatabase>,
+    loc: L,
+) -> Result<Mark, StorageError> {
+    let loc = loc.into().into_owned();
+    db.read_with(move |txn| txn.read_marks()?.get(&txn.read_tree()?, loc))
+        .await
+}
+
 pub(crate) fn set<'a, L: Into<TreeLoc<'a>>>(
     db: &Arc<ArenaDatabase>,
     loc: L,
@@ -36,6 +46,27 @@ pub(crate) fn set<'a, L: Into<TreeLoc<'a>>>(
     txn.commit()?;
     Ok(())
 }
+
+pub(crate) async fn set_async<'a, L: Into<TreeLoc<'a>>>(
+    db: &Arc<ArenaDatabase>,
+    loc: L,
+    mark: Mark,
+) -> Result<(), StorageError> {
+    let loc = loc.into().into_owned();
+    db.write_with(move |txn| {
+        {
+            let mut marks = txn.write_marks()?;
+            let mut tree = txn.write_tree()?;
+            let mut dirty = txn.write_dirty()?;
+
+            marks.set(&mut tree, &mut dirty, loc, mark)?;
+        }
+        txn.commit()?;
+        Ok(())
+    })
+    .await
+}
+
 pub(crate) fn clear<'a, L: Into<TreeLoc<'a>>>(
     db: &Arc<ArenaDatabase>,
     loc: L,
@@ -66,12 +97,40 @@ pub(crate) fn set_arena_mark(db: &Arc<ArenaDatabase>, mark: Mark) -> Result<(), 
     Ok(())
 }
 
+pub(crate) async fn set_arena_mark_async(
+    db: &Arc<ArenaDatabase>,
+    mark: Mark,
+) -> Result<(), StorageError> {
+    db.write_with(move |txn| {
+        {
+            let mut marks = txn.write_marks()?;
+            let mut tree = txn.write_tree()?;
+            let mut dirty = txn.write_dirty()?;
+            let root = tree.root();
+
+            marks.set(&mut tree, &mut dirty, root, mark)?;
+        }
+        txn.commit()?;
+        Ok(())
+    })
+    .await
+}
+
 pub(crate) fn get_arena_mark(db: &Arc<ArenaDatabase>) -> Result<Mark, StorageError> {
     let txn = db.begin_read()?;
     let root = txn.read_tree()?.root();
     let mark = txn.read_marks()?.get(&txn.read_tree()?, root)?;
 
     Ok(mark)
+}
+
+pub(crate) async fn get_arena_mark_async(db: &Arc<ArenaDatabase>) -> Result<Mark, StorageError> {
+    db.read_with(|txn| {
+        let tree = txn.read_tree()?;
+        let root = tree.root();
+        txn.read_marks()?.get(&tree, root)
+    })
+    .await
 }
 pub(crate) fn clear_arena_mark<'a, L: Into<TreeLoc<'a>>>(
     db: &Arc<ArenaDatabase>,
