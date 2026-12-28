@@ -1,10 +1,14 @@
 #![allow(dead_code)] // work in progress
+
+mod jobtracker;
+
 use crate::arena::db::ArenaDatabase;
 use crate::arena::job::{JobEvent, JobReadOperations};
 use crate::arena::types::{JobTableEntry, StorageJob};
 use crate::types::PathId;
 use crate::{JobId, JobStatus, StorageError};
 use futures::future::BoxFuture;
+use jobtracker::JobTracker;
 use realize_types::UnixTime;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -13,7 +17,7 @@ use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinSet;
 use tokio::time;
 use tokio_util::sync::CancellationToken;
-use tokio_util::task::{AbortOnDropHandle, JoinMap};
+use tokio_util::task::AbortOnDropHandle;
 
 type JobProcessor = Box<
     dyn (Fn(Arc<ArenaDatabase>, StorageJob) -> BoxFuture<'static, Result<JobStatus, StorageError>>)
@@ -353,7 +357,9 @@ impl NextEngine {
         let db = Arc::clone(&self.db);
         let tx = tx.clone();
 
-        AbortOnDropHandle::new(tokio::spawn(async move { scan_jobs(&db, tx, active).await }))
+        AbortOnDropHandle::new(tokio::spawn(
+            async move { scan_jobs(&db, tx, active).await },
+        ))
     }
 }
 
@@ -370,93 +376,6 @@ enum JobLoopEvent {
     /// Fetch all jobs from the database and check them all. This is
     /// necessary at startup or if the broadcast channels lags.
     Scan,
-}
-
-/// Track processing jobs and associated information.
-struct JobTracker {
-    job_map: HashMap<PathId, JobId>,
-    join_map: JoinMap<PathId, Result<(), StorageError>>,
-}
-
-impl JobTracker {
-    fn new() -> Self {
-        Self {
-            job_map: HashMap::new(),
-            join_map: JoinMap::new(),
-        }
-    }
-
-    /// Cancel a specific job, if it is being processed.
-    ///
-    /// Return true if a job was cancelled
-    fn cancel(&mut self, pathid: PathId, jobid: JobId) -> bool {
-        if self.is_processing(pathid, jobid) {
-            self.cancel_for_path(pathid).is_some()
-        } else {
-            false
-        }
-    }
-
-    /// Report the ids of all jobs being processed.
-    fn processing(&self) -> impl Iterator<Item = (PathId, JobId)> {
-        self.job_map.iter().map(|(k, v)| (*k, *v))
-    }
-
-    /// Cancel any job processing `pathid`.
-    ///
-    /// Return the id of the job that was cancelled.
-    fn cancel_for_path(&mut self, pathid: PathId) -> Option<JobId> {
-        let jobid = self.job_map.remove(&pathid);
-        if jobid.is_some() && self.join_map.abort(&pathid) {
-            jobid
-        } else {
-            None
-        }
-    }
-
-    /// Checks whether a specific job is being processed.
-    fn is_processing(&self, pathid: PathId, id: JobId) -> bool {
-        self.job_map.get(&pathid).is_some_and(|v| *v == id)
-    }
-
-    /// Schedule processing for the given job.
-    ///
-    /// Return the ID of the job that was just replaced, if any.
-    fn spawn<F>(&mut self, pathid: PathId, jobid: JobId, task: F) -> Option<JobId>
-    where
-        F: Future<Output = Result<(), StorageError>> + Send + 'static,
-    {
-        let replaced = self.job_map.insert(pathid, jobid);
-        self.join_map.spawn(pathid, task);
-
-        replaced
-    }
-
-    /// Wait for results from the next job.
-    ///
-    /// Results don't include cancellations.
-    async fn join_next(&mut self) -> Option<(PathId, JobId, Option<StorageError>)> {
-        while let Some((pathid, result)) = self.join_map.join_next().await {
-            if self.join_map.contains_key(&pathid) {
-                // Task has already been replaced.
-                continue;
-            }
-
-            let Some(jobid) = self.job_map.remove(&pathid) else {
-                continue;
-            };
-
-            if result.as_ref().err().is_some_and(|err| err.is_cancelled()) {
-                // Ignore cancellations
-                continue;
-            }
-
-            let result = result.map_err(|e| e.into()).flatten();
-            return Some((pathid, jobid, result.err()));
-        }
-
-        None
-    }
 }
 
 /// Send [JobLoopEvent::Check] for jobs on the database as well as
