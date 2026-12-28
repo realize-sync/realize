@@ -20,7 +20,7 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 
 type JobProcessor = Box<
-    dyn (Fn(Arc<ArenaDatabase>, StorageJob) -> BoxFuture<'static, Result<JobStatus, StorageError>>)
+    dyn (Fn(Arc<ArenaDatabase>, StorageJob) -> BoxFuture<'static, Result<JobStatus, anyhow::Error>>)
         + Sync
         + Send
         + 'static,
@@ -50,7 +50,7 @@ impl NextEngine {
     ) -> Arc<NextEngine>
     where
         F: Fn(Arc<ArenaDatabase>, StorageJob) -> Fut + Sync + Send + 'static,
-        Fut: Future<Output = Result<JobStatus, StorageError>> + Send + 'static,
+        Fut: Future<Output = Result<JobStatus, anyhow::Error>> + Send + 'static,
     {
         Arc::new(NextEngine {
             db: Arc::clone(db),
@@ -258,7 +258,7 @@ impl NextEngine {
             );
 
             // Spawning a separate task for processing to catch panics and treat them as failures.
-            let result: Result<JobStatus, StorageError> = AbortOnDropHandle::new(tokio::spawn({
+            let result: Result<JobStatus, anyhow::Error> = AbortOnDropHandle::new(tokio::spawn({
                 let this = Arc::clone(self);
                 let job = job.clone();
                 let db = Arc::clone(&this.db);
@@ -740,7 +740,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn retries_failed_job_until_success() -> anyhow::Result<()> {
-        retry_until_success(|| Err(StorageError::Unavailable)).await
+        retry_until_success(|| Err(anyhow::anyhow!("fake"))).await
     }
 
     #[tokio::test(start_paused = true)]
@@ -759,7 +759,7 @@ mod tests {
     }
 
     async fn retry_until_success(
-        create_err: impl Fn() -> Result<JobStatus, StorageError> + Sync + Send + Clone + 'static,
+        create_err: impl Fn() -> Result<JobStatus, anyhow::Error> + Sync + Send + Clone + 'static,
     ) -> anyhow::Result<()> {
         let fixture = Fixture::setup()?;
         let path = Path::parse("flaky.txt")?;
@@ -827,7 +827,7 @@ mod tests {
                     let attempts = Arc::clone(&attempts);
                     async move {
                         attempts.fetch_add(1, Ordering::SeqCst);
-                        Err(StorageError::Unavailable)
+                        Err(anyhow::anyhow!("fake"))
                     }
                 }
             },
@@ -951,7 +951,7 @@ mod tests {
             async move {
                 let _ = tx.send(job);
                 if fail_first.swap(false, Ordering::SeqCst) {
-                    Err(StorageError::Unavailable)
+                    Err(anyhow::anyhow!("fake"))
                 } else {
                     Ok(JobStatus::Done)
                 }
@@ -1049,7 +1049,7 @@ mod tests {
                 let _ = tx.send(job.clone());
                 match job {
                     StorageJob::External(Job::Download(_, hash)) if hash == VERSION_1 => {
-                        Err(StorageError::Unavailable)
+                        Err(anyhow::anyhow!("fake"))
                     }
                     _ => Ok(JobStatus::Done),
                 }
@@ -1142,7 +1142,7 @@ mod tests {
                     attempts.fetch_add(1, Ordering::SeqCst);
                     let _ = v1_started_tx.send(());
                     v1_release.notified().await;
-                    Err(StorageError::Unavailable)
+                    Err(anyhow::anyhow!("fake"))
                 }
             }
         });
@@ -1233,7 +1233,7 @@ mod tests {
                         StorageJob::External(Job::Download(p, _)) if *p == deleted_path => {
                             let _ = deleted_tx.send(job);
                             if fail_deleted.swap(false, Ordering::SeqCst) {
-                                Err(StorageError::Unavailable)
+                                Err(anyhow::anyhow!("fake"))
                             } else {
                                 Ok(JobStatus::Done)
                             }
@@ -1402,7 +1402,7 @@ mod tests {
             async move {
                 let _ = started_tx.send(job);
                 if fail_first.swap(false, Ordering::SeqCst) {
-                    Err(StorageError::Unavailable)
+                    Err(anyhow::anyhow!("fake"))
                 } else {
                     Ok(JobStatus::Done)
                 }
