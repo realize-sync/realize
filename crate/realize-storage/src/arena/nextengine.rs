@@ -257,6 +257,7 @@ impl NextEngine {
                 failure_count + 1,
             );
 
+            // Spawning a separate task for processing to catch panics and treat them as failures.
             let result: Result<JobStatus, StorageError> = AbortOnDropHandle::new(tokio::spawn({
                 let this = Arc::clone(self);
                 let job = job.clone();
