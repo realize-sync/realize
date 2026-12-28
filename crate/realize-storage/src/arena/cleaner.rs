@@ -66,10 +66,8 @@ async fn next_expiration(
     let expiration = config.expiration;
     let trash_expiration = config.trash_expiration;
     if expiration.is_some() || trash_expiration.is_some() {
-        return tokio::task::spawn_blocking({
-            let db = db.clone();
-            move || {
-                let txn = db.begin_read()?;
+        return db
+            .read_with(move |txn| {
                 let blobs = txn.read_blobs()?;
 
                 let next_cache_expiration = if let Some(expiration) = expiration {
@@ -92,9 +90,8 @@ async fn next_expiration(
                     (e, None) => e,
                     (Some(a), Some(b)) => Some(std::cmp::min(a, b)),
                 })
-            }
-        })
-        .await?;
+            })
+            .await;
     }
     Ok(None)
 }
@@ -106,26 +103,22 @@ async fn cleanup_expired(
     let expiration = config.expiration;
     let trash_expiration = config.trash_expiration;
     if expiration.is_some() || trash_expiration.is_some() {
-        tokio::task::spawn_blocking({
-            let db = db.clone();
-            move || {
-                let txn = db.begin_write()?;
-                {
-                    let mut tree = txn.write_tree()?;
-                    let mut blobs = txn.write_blobs()?;
-                    if let Some(trash_expiration) = trash_expiration {
-                        blobs.expire(&mut tree, trash_expiration, LruQueueId::Archived)?;
-                    }
-                    if let Some(expiration) = expiration {
-                        blobs.expire(&mut tree, expiration, LruQueueId::Cached)?;
-                    }
+        db.write_with(move |txn| {
+            {
+                let mut tree = txn.write_tree()?;
+                let mut blobs = txn.write_blobs()?;
+                if let Some(trash_expiration) = trash_expiration {
+                    blobs.expire(&mut tree, trash_expiration, LruQueueId::Archived)?;
                 }
-                txn.commit()?;
-
-                Ok::<(), StorageError>(())
+                if let Some(expiration) = expiration {
+                    blobs.expire(&mut tree, expiration, LruQueueId::Cached)?;
+                }
             }
+            txn.commit()?;
+
+            Ok::<(), StorageError>(())
         })
-        .await??;
+        .await?;
     }
 
     Ok(())
@@ -136,21 +129,18 @@ async fn check_limits_async(
     config: &DiskUsageConfig,
     usage: DiskUsage,
 ) -> Result<(), StorageError> {
-    tokio::task::spawn_blocking({
+    let (byte_disk_total, byte_disk_free) = tokio::task::spawn_blocking({
         let db = db.clone();
-        let limits = config.clone();
-        move || {
-            let (byte_disk_total, byte_disk_free) = db.blobs().disk_space()?;
-            check_limits(&db, &limits, &usage, byte_disk_total, byte_disk_free)
-        }
+        move || db.blobs().disk_space()
     })
-    .await?
+    .await??;
+    check_limits(db, config, &usage, byte_disk_total, byte_disk_free).await
 }
 
 /// Apply `limits` as necessary by calling
 /// [super::blob::WritableOpenBlob::cleanup] as necessary when disk
 /// usage has changed.
-fn check_limits(
+async fn check_limits(
     db: &Arc<ArenaDatabase>,
     limits: &DiskUsageConfig,
     usage: &DiskUsage,
@@ -195,18 +185,23 @@ fn check_limits(
             );
 
             // Perform cleanup
-            let txn = db.begin_write()?;
-            {
-                let mut blobs = txn.write_blobs()?;
-                let mut tree = txn.write_tree()?;
-                blobs.cleanup(&mut tree, evictable_target)?;
+            let usage = usage.clone();
+            db.write_with(move |txn| {
+                {
+                    let mut blobs = txn.write_blobs()?;
+                    let mut tree = txn.write_tree()?;
+                    blobs.cleanup(&mut tree, evictable_target)?;
 
-                log::info!(
-                    "[{tag}] Usage went from {usage:?} to {:?} after cleanup",
-                    blobs.disk_usage()?
-                );
-            };
-            txn.commit()?;
+                    log::info!(
+                        "[{tag}] Usage went from {usage:?} to {:?} after cleanup",
+                        blobs.disk_usage()?
+                    );
+                };
+                txn.commit()?;
+
+                Ok::<(), StorageError>(())
+            })
+            .await?;
         }
     }
 
@@ -341,8 +336,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_check_limits_no_cleanup_needed() -> anyhow::Result<()> {
+    #[tokio::test]
+    async fn test_check_limits_no_cleanup_needed() -> anyhow::Result<()> {
         let fixture = Fixture::setup()?;
 
         // Create a small blob that won't exceed limits
@@ -358,7 +353,8 @@ mod tests {
             &usage,
             TEST_BYTE_TOTAL,
             TEST_BYTE_FREE,
-        )?;
+        )
+        .await?;
 
         // Verify blob still exists
         let txn = fixture.begin_read()?;
@@ -369,8 +365,8 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn test_check_limits_cleanup_triggered() -> anyhow::Result<()> {
+    #[tokio::test]
+    async fn test_check_limits_cleanup_triggered() -> anyhow::Result<()> {
         let fixture = Fixture::setup()?;
 
         // Create multiple blobs to exceed the limit
@@ -392,7 +388,8 @@ mod tests {
             &usage,
             TEST_BYTE_TOTAL,
             TEST_BYTE_FREE,
-        )?;
+        )
+        .await?;
 
         // Verify some blobs were cleaned up
         let txn = fixture.begin_read()?;
@@ -412,8 +409,8 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn test_check_limits_percentage_based() -> anyhow::Result<()> {
+    #[tokio::test]
+    async fn test_check_limits_percentage_based() -> anyhow::Result<()> {
         let fixture = Fixture::setup()?;
 
         // Create a blob
@@ -429,13 +426,14 @@ mod tests {
             &usage,
             TEST_BYTE_TOTAL,
             TEST_BYTE_FREE,
-        )?;
+        )
+        .await?;
 
         Ok(())
     }
 
-    #[test]
-    fn test_check_limits_protected_blobs_preserved() -> anyhow::Result<()> {
+    #[tokio::test]
+    async fn test_check_limits_protected_blobs_preserved() -> anyhow::Result<()> {
         let fixture = Fixture::setup()?;
 
         // Create protected and unprotected blobs
@@ -475,7 +473,8 @@ mod tests {
             &usage,
             TEST_BYTE_TOTAL,
             TEST_BYTE_FREE,
-        )?;
+        )
+        .await?;
 
         // Verify protected blob still exists, unprotected may be gone
         let txn = fixture.begin_read()?;
@@ -505,8 +504,8 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn test_check_limits_with_leave_parameter_in_effect() -> anyhow::Result<()> {
+    #[tokio::test]
+    async fn test_check_limits_with_leave_parameter_in_effect() -> anyhow::Result<()> {
         let fixture = Fixture::setup()?;
 
         let path = Path::parse("large.txt")?;
@@ -524,7 +523,7 @@ mod tests {
         };
 
         // there's enough free space for now
-        check_limits(&fixture.db, &limits, &usage, TEST_BYTE_TOTAL, 60 * GB)?;
+        check_limits(&fixture.db, &limits, &usage, TEST_BYTE_TOTAL, 60 * GB).await?;
 
         // blob is still available
         {
@@ -535,7 +534,7 @@ mod tests {
         }
 
         // not enough free space anymore
-        check_limits(&fixture.db, &limits, &usage, TEST_BYTE_TOTAL, 45 * GB)?;
+        check_limits(&fixture.db, &limits, &usage, TEST_BYTE_TOTAL, 45 * GB).await?;
 
         // blob was cleaned up
         {
@@ -549,8 +548,8 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn test_check_limits_with_leave_percentage() -> anyhow::Result<()> {
+    #[tokio::test]
+    async fn test_check_limits_with_leave_percentage() -> anyhow::Result<()> {
         let fixture = Fixture::setup()?;
 
         // Create a blob
@@ -572,7 +571,8 @@ mod tests {
             &usage,
             TEST_BYTE_TOTAL,
             TEST_BYTE_FREE, // 50GB free, but we need to leave 60GB
-        )?;
+        )
+        .await?;
 
         // Verify blob was cleaned up
         let txn = fixture.begin_read()?;
@@ -583,8 +583,8 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn test_check_limits_tolerance_calculation() -> anyhow::Result<()> {
+    #[tokio::test]
+    async fn test_check_limits_tolerance_calculation() -> anyhow::Result<()> {
         let fixture = Fixture::setup()?;
 
         // Create a blob that's just under the tolerance threshold
@@ -602,7 +602,8 @@ mod tests {
             &usage,
             TEST_BYTE_TOTAL,
             TEST_BYTE_FREE,
-        )?;
+        )
+        .await?;
 
         // Verify blob still exists
         let txn = fixture.begin_read()?;
@@ -613,8 +614,8 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn test_check_limits_all_protected_blobs() -> anyhow::Result<()> {
+    #[tokio::test]
+    async fn test_check_limits_all_protected_blobs() -> anyhow::Result<()> {
         let fixture = Fixture::setup()?;
 
         // Create only protected blobs
@@ -644,7 +645,8 @@ mod tests {
             &usage,
             TEST_BYTE_TOTAL,
             TEST_BYTE_FREE,
-        )?;
+        )
+        .await?;
 
         // Verify protected blob still exists
         let txn = fixture.begin_read()?;
@@ -655,8 +657,8 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn test_check_limits_edge_case_zero_limits() -> anyhow::Result<()> {
+    #[tokio::test]
+    async fn test_check_limits_edge_case_zero_limits() -> anyhow::Result<()> {
         let fixture = Fixture::setup()?;
 
         // Create a blob
@@ -673,7 +675,8 @@ mod tests {
             &usage,
             TEST_BYTE_TOTAL,
             TEST_BYTE_FREE,
-        )?;
+        )
+        .await?;
 
         // Verify blob was cleaned up
         let txn = fixture.begin_read()?;
