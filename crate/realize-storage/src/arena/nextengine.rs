@@ -71,7 +71,6 @@ impl NextEngine {
         // Send report of new jobs to rx
         set.spawn({
             let subscription_rx = self.db.jobs().subscribe();
-            let tx = tx.clone();
             let db = Arc::clone(&self.db);
             let shutdown = shutdown.clone();
             async move {
@@ -80,37 +79,23 @@ impl NextEngine {
             }
         });
 
-        // Initial scan
-        set.spawn({
-            let db = Arc::clone(&self.db);
-            let tx = tx.clone();
-            async move { scan_jobs(&db, tx, HashMap::new()).await }
-        });
-
         // Process jobs reported on rx
         set.spawn({
             let shutdown = shutdown.clone();
             let this = Arc::clone(self);
-            async move { this.job_loop(tx, rx, shutdown).await }
+            async move { this.job_loop(rx, shutdown).await }
         });
 
         // Errors at this level are all considered unrecoverable.
         // Give up if one subtask fails, and forward the error.
         while let Some(result) = set.join_next().await {
-            match result {
-                Ok(Ok(())) => {}
-                Err(err) => {
-                    shutdown.cancel();
-                    let result = Err(err.into());
-                    let _ = set.join_all().await;
-                    return result;
-                }
-                Ok(Err(err)) => {
-                    shutdown.cancel();
-                    let result = Err(err);
-                    let _ = set.join_all().await;
-                    return result;
-                }
+            if let Err(err) = result.map_err(StorageError::from).flatten() {
+                shutdown.cancel();
+
+                // Avoiding join_all to not panic if one job panicked.
+                while set.join_next().await.is_some() {}
+
+                return Err(err);
             }
         }
 
@@ -122,14 +107,13 @@ impl NextEngine {
     /// This loop is controlled by the internal mpsc channel `rx`.
     async fn job_loop(
         self: &Arc<NextEngine>,
-        tx: mpsc::Sender<JobLoopEvent>,
         mut rx: mpsc::Receiver<JobLoopEvent>,
         shutdown: CancellationToken,
     ) -> Result<(), StorageError> {
         let tag = self.db.tag();
         let mut tracker = JobTracker::new();
-        let mut rescan = None;
-        let mut rescan_needed = false;
+
+        self.scan(&mut tracker, &shutdown).await?;
 
         loop {
             tokio::select!(
@@ -156,11 +140,7 @@ impl NextEngine {
                             self.schedule(pathid, entry, &mut tracker)?;
                         }
                         Some(JobLoopEvent::Scan) => {
-                            if rescan.is_some() {
-                                rescan_needed = true;
-                                continue;
-                            }
-                            rescan = Some(self.rescan(&tracker, &tx));
+                            self.scan(&mut tracker, &shutdown).await?;
                         }
                     }
                 }
@@ -179,35 +159,6 @@ impl NextEngine {
                         log::error!("[{tag}] Handling of job #{jobid} for {pathid} failed: {err}");
                         return Err(err);
                     }
-                }
-
-                // Handle result from re-scan task.
-                result = async {
-                    match rescan.as_mut() {
-                        None => std::future::pending().await,
-                        Some(handle) => handle.await
-                    }
-                } => {
-                    rescan = None;
-                    match result {
-                        Ok(Ok(())) => {
-                            if rescan_needed {
-                                rescan_needed = false;
-                                rescan = Some(self.rescan(&tracker, &tx));
-                            }
-                        }
-
-                        // Any error is considered unrecoverable.
-                        Err(join_err) => {
-                            log::error!("[{tag}] Rescan failed: {join_err}");
-                            return Err(join_err.into());
-                        }
-                        Ok(Err(storage_err)) => {
-                            log::error!("[{tag}] Rescan failed: {storage_err}");
-                            return Err(storage_err);
-                        }
-                    }
-
                 }
             );
         }
@@ -344,22 +295,50 @@ impl NextEngine {
         }
     }
 
-    /// Launch a re-scan of the jobs in the job table.
+    /// Take into account all jobs read from the database, all at once.
     ///
-    /// The re-scan also compares with the set of known jobs in
-    /// `job_map` in case these jobs have been deleted.
-    fn rescan(
-        &self,
-        jobs: &JobTracker,
-        tx: &mpsc::Sender<JobLoopEvent>,
-    ) -> AbortOnDropHandle<Result<(), StorageError>> {
-        let active = jobs.processing().collect::<HashMap<_, _>>();
-        let db = Arc::clone(&self.db);
-        let tx = tx.clone();
+    /// Also, if there are jobs processing that are not on the
+    /// database, cancel them. This is useful when re-scanning the jobs,
+    /// after the broadcast channel was found lagging..
+    async fn scan(
+        self: &Arc<NextEngine>,
+        tracker: &mut JobTracker,
+        shutdown: &CancellationToken,
+    ) -> Result<(), StorageError> {
+        let all_jobs_fut = self.db.read_with(|txn| {
+            let jobs = txn.read_jobs()?;
+            let iter = jobs.all_jobs();
 
-        AbortOnDropHandle::new(tokio::spawn(
-            async move { scan_jobs(&db, tx, active).await },
-        ))
+            iter.collect::<Result<Vec<_>, _>>()
+        });
+        let all_jobs = tokio::select!(
+            _ = shutdown.cancelled() => {
+                // Give up right away, ignore the result
+                return Ok(());
+            },
+            all_jobs = all_jobs_fut => {
+                all_jobs
+            }
+        )?;
+
+        let mut processing = tracker.processing().collect::<HashMap<PathId, JobId>>();
+        for (pathid, _) in &all_jobs {
+            processing.remove(&pathid);
+        }
+        for (pathid, jobid) in processing {
+            if tracker.cancel(pathid, jobid) {
+                log::debug!(
+                    "[{}] Stop abandoned job #{jobid} for {pathid:?}",
+                    self.db.tag()
+                );
+            }
+        }
+
+        for (pathid, entry) in all_jobs {
+            self.schedule(pathid, Some(entry), tracker)?;
+        }
+
+        Ok(())
     }
 }
 
@@ -578,16 +557,12 @@ mod tests {
             EngineHandle { shutdown, handle }
         }
 
-        fn start_job_loop(
-            self: &Arc<Self>,
-            tx: mpsc::Sender<JobLoopEvent>,
-            rx: mpsc::Receiver<JobLoopEvent>,
-        ) -> EngineHandle {
+        fn start_job_loop(self: &Arc<Self>, rx: mpsc::Receiver<JobLoopEvent>) -> EngineHandle {
             let shutdown = CancellationToken::new();
             let handle = tokio::spawn({
                 let this = Arc::clone(self);
                 let shutdown = shutdown.clone();
-                async move { this.job_loop(tx, rx, shutdown).await }
+                async move { this.job_loop(rx, shutdown).await }
             });
 
             EngineHandle { shutdown, handle }
@@ -1267,7 +1242,7 @@ mod tests {
                 }
             }
         });
-        let handle = engine.start_job_loop(tx.clone(), rx);
+        let handle = engine.start_job_loop(rx);
 
         // Start deleted_path and wait until it fails once and enters its 60s backoff sleep.
         tx.send(JobLoopEvent::ScheduleJob(deleted_pathid)).await?;
@@ -1432,7 +1407,7 @@ mod tests {
                 }
             }
         });
-        let handle = engine.start_job_loop(tx.clone(), rx);
+        let handle = engine.start_job_loop(rx);
 
         // First attempt (JobId(1)) fails and enters 60s backoff.
         tx.send(JobLoopEvent::ScheduleJob(pathid)).await?;
