@@ -1,6 +1,6 @@
 #![allow(dead_code)] // work in progress
 
-use super::db::ArenaDatabase;
+use super::db::{ArenaDatabase, ArenaWriteTransaction};
 use super::dirty::WritableOpenDirty;
 use super::history::{HistoryReadOperations, WritableOpenHistory};
 use super::tree::{TreeExt, TreeLoc, TreeReadOperations, WritableOpenTree};
@@ -222,10 +222,15 @@ pub async fn indexed_file_async(
     db: &Arc<ArenaDatabase>,
     path: &realize_types::Path,
 ) -> Result<Option<IndexedFile>, StorageError> {
-    let db = Arc::clone(db);
     let path = path.clone();
 
-    task::spawn_blocking(move || indexed_file(&db, &path)).await?
+    db.read_with(move |txn| {
+        let cache = txn.read_cache()?;
+        let tree = txn.read_tree()?;
+
+        cache.indexed(&tree, &path)
+    })
+    .await
 }
 
 /// Check whether a given file is in the index already.
@@ -245,41 +250,38 @@ pub async fn has_local_file_async<T>(db: &Arc<ArenaDatabase>, path: T) -> Result
 where
     T: AsRef<realize_types::Path>,
 {
-    let path = path.as_ref();
-    let db = Arc::clone(db);
-    let path = path.clone();
+    let path = path.as_ref().clone();
 
-    task::spawn_blocking(move || has_local_file(&db, &path)).await?
+    db.read_with(move |txn| {
+        let cache = txn.read_cache()?;
+        let tree = txn.read_tree()?;
+
+        cache.has_local_file(&tree, &path)
+    })
+    .await
 }
 
 /// Mark the file as modified, but not yet indexed.
-pub(crate) fn preindex(
-    db: &Arc<ArenaDatabase>,
-    path: &realize_types::Path,
-) -> Result<(), StorageError> {
-    let txn = db.begin_write()?;
-    {
-        let mut cache = txn.write_cache()?;
-        let mut tree = txn.write_tree()?;
-        let mut dirty = txn.write_dirty()?;
-        let mut blobs = txn.write_blobs()?;
-
-        cache.preindex(&mut tree, &mut blobs, &mut dirty, path)?;
-    }
-
-    txn.commit()?;
-
-    Ok(())
-}
-
 pub async fn preindex_async(
     db: &Arc<ArenaDatabase>,
     path: &realize_types::Path,
 ) -> Result<(), StorageError> {
-    let db = Arc::clone(db);
     let path = path.clone();
 
-    task::spawn_blocking(move || preindex(&db, &path)).await?
+    db.write_with(move |txn| {
+        {
+            let mut cache = txn.write_cache()?;
+            let mut tree = txn.write_tree()?;
+            let mut dirty = txn.write_dirty()?;
+            let mut blobs = txn.write_blobs()?;
+
+            cache.preindex(&mut tree, &mut blobs, &mut dirty, &path)?;
+        }
+        txn.commit()?;
+
+        Ok(())
+    })
+    .await
 }
 
 /// Add a file entry with the given values. Replace one if it exists.
@@ -290,7 +292,29 @@ pub(crate) fn add_file(
     mtime: UnixTime,
     hash: Hash,
 ) -> Result<(), StorageError> {
-    let txn = db.begin_write()?;
+    add_file_in_txn(db.begin_write()?, path, size, mtime, hash)
+}
+
+pub async fn add_file_async(
+    db: &Arc<ArenaDatabase>,
+    path: &realize_types::Path,
+    size: u64,
+    mtime: UnixTime,
+    hash: Hash,
+) -> Result<(), StorageError> {
+    let path = path.clone();
+
+    db.write_with(move |txn| add_file_in_txn(txn, &path, size, mtime, hash))
+        .await
+}
+
+fn add_file_in_txn(
+    txn: ArenaWriteTransaction,
+    path: &realize_types::Path,
+    size: u64,
+    mtime: UnixTime,
+    hash: Hash,
+) -> Result<(), StorageError> {
     {
         let mut cache = txn.write_cache()?;
         let mut tree = txn.write_tree()?;
@@ -309,38 +333,9 @@ pub(crate) fn add_file(
             hash,
         )?;
     }
-
     txn.commit()?;
 
     Ok(())
-}
-
-pub async fn add_file_async(
-    db: &Arc<ArenaDatabase>,
-    path: &realize_types::Path,
-    size: u64,
-    mtime: UnixTime,
-    hash: Hash,
-) -> Result<(), StorageError> {
-    let db = Arc::clone(db);
-    let path = path.clone();
-
-    task::spawn_blocking(move || add_file(&db, &path, size, mtime, hash)).await?
-}
-
-/// Add a file entry if it matches the file on disk.
-pub(crate) fn add_file_if_matches(
-    db: &Arc<ArenaDatabase>,
-    path: &realize_types::Path,
-    size: u64,
-    mtime: UnixTime,
-    hash: Hash,
-) -> Result<bool, StorageError> {
-    match add_file(db, path, size, mtime, hash) {
-        Ok(_) => Ok(true),
-        Err(StorageError::LocalFileMismatch) => Ok(false),
-        Err(err) => Err(err),
-    }
 }
 
 pub async fn add_file_if_matches_async(
@@ -350,10 +345,11 @@ pub async fn add_file_if_matches_async(
     mtime: UnixTime,
     hash: Hash,
 ) -> Result<bool, StorageError> {
-    let db = Arc::clone(db);
-    let path = path.clone();
-
-    task::spawn_blocking(move || add_file_if_matches(&db, &path, size, mtime, hash)).await?
+    match add_file_async(db, path, size, mtime, hash).await {
+        Ok(_) => Ok(true),
+        Err(StorageError::LocalFileMismatch) => Ok(false),
+        Err(err) => Err(err),
+    }
 }
 
 /// Remove a file entry if the file is missing from disk.
@@ -361,8 +357,26 @@ pub(crate) fn remove_file_if_missing(
     db: &Arc<ArenaDatabase>,
     path: &realize_types::Path,
 ) -> Result<bool, StorageError> {
-    let txn = db.begin_write()?;
-    if fs_utils::metadata_no_symlink_blocking(db.cache().datadir(), path).is_err() {
+    remove_file_if_missing_in_txn(db.begin_write()?, db.cache().datadir(), path)
+}
+
+pub async fn remove_file_if_missing_async(
+    db: &Arc<ArenaDatabase>,
+    path: &realize_types::Path,
+) -> Result<bool, StorageError> {
+    let path = path.clone();
+    let datadir = db.cache().datadir().to_path_buf();
+
+    db.write_with(move |txn| remove_file_if_missing_in_txn(txn, &datadir, &path))
+        .await
+}
+
+fn remove_file_if_missing_in_txn(
+    txn: ArenaWriteTransaction,
+    datadir: &std::path::Path,
+    path: &realize_types::Path,
+) -> Result<bool, StorageError> {
+    if fs_utils::metadata_no_symlink_blocking(datadir, path).is_err() {
         {
             let mut tree = txn.write_tree()?;
             let mut blobs = txn.write_blobs()?;
@@ -376,16 +390,6 @@ pub(crate) fn remove_file_if_missing(
     }
 
     Ok(false)
-}
-
-pub async fn remove_file_if_missing_async(
-    db: &Arc<ArenaDatabase>,
-    path: &realize_types::Path,
-) -> Result<bool, StorageError> {
-    let db = Arc::clone(db);
-    let path = path.clone();
-
-    task::spawn_blocking(move || remove_file_if_missing(&db, &path)).await?
 }
 
 /// Send all valid entries of the file table to the given channel.
@@ -427,7 +431,13 @@ pub(crate) fn remove_file_or_dir(
     db: &Arc<ArenaDatabase>,
     path: &realize_types::Path,
 ) -> Result<(), StorageError> {
-    let txn = db.begin_write()?;
+    remove_file_or_dir_in_txn(db.begin_write()?, path)
+}
+
+fn remove_file_or_dir_in_txn(
+    txn: ArenaWriteTransaction,
+    path: &realize_types::Path,
+) -> Result<(), StorageError> {
     {
         let mut tree = txn.write_tree()?;
         let mut blobs = txn.write_blobs()?;
@@ -494,11 +504,10 @@ pub async fn remove_file_or_dir_async<T>(
 where
     T: AsRef<realize_types::Path>,
 {
-    let path = path.as_ref();
-    let db = Arc::clone(db);
-    let path = path.clone();
+    let path = path.as_ref().clone();
 
-    task::spawn_blocking(move || remove_file_or_dir(&db, &path)).await?
+    db.write_with(move |txn| remove_file_or_dir_in_txn(txn, &path))
+        .await
 }
 
 /// Index of the last history entry that was written.
@@ -508,9 +517,8 @@ pub(crate) fn last_history_index(db: &Arc<ArenaDatabase>) -> Result<u64, Storage
 
 /// Index of the last history entry that was written.
 pub(crate) async fn last_history_index_async(db: &Arc<ArenaDatabase>) -> Result<u64, StorageError> {
-    let db = Arc::clone(db);
-
-    task::spawn_blocking(move || last_history_index(&db)).await?
+    db.read_with(|txn| txn.read_history()?.last_history_index())
+        .await
 }
 
 #[cfg(test)]
@@ -569,6 +577,21 @@ mod tests {
             .collect()
     }
 
+    /// Add a file entry if it matches the file on disk.
+    pub(crate) fn add_file_if_matches(
+        db: &Arc<ArenaDatabase>,
+        path: &realize_types::Path,
+        size: u64,
+        mtime: UnixTime,
+        hash: Hash,
+    ) -> Result<bool, StorageError> {
+        match add_file(db, path, size, mtime, hash) {
+            Ok(_) => Ok(true),
+            Err(StorageError::LocalFileMismatch) => Ok(false),
+            Err(err) => Err(err),
+        }
+    }
+
     #[test]
     fn index_add_file() -> anyhow::Result<()> {
         let fixture = Fixture::setup()?;
@@ -593,7 +616,7 @@ mod tests {
         let foo = datadir.join("foo");
         fs::write(&foo, b"foo")?;
 
-        assert!(super::add_file_if_matches(
+        assert!(add_file_if_matches(
             &fixture.db,
             &realize_types::Path::parse("foo")?,
             3,
@@ -615,7 +638,7 @@ mod tests {
         let file_path = datadir.join("foo");
         fs::write(&file_path, b"foo")?;
 
-        assert!(!super::add_file_if_matches(
+        assert!(!add_file_if_matches(
             &fixture.db,
             &realize_types::Path::parse("foo")?,
             3,
@@ -637,7 +660,7 @@ mod tests {
         let file_path = datadir.join("foo");
         fs::write(&file_path, b"foo")?;
 
-        assert!(!super::add_file_if_matches(
+        assert!(!add_file_if_matches(
             &fixture.db,
             &realize_types::Path::parse("foo")?,
             2,
@@ -661,7 +684,7 @@ mod tests {
         let mtime = UnixTime::mtime(&file_path.metadata()?);
         std::fs::remove_file(&file_path)?;
 
-        assert!(!super::add_file_if_matches(
+        assert!(!add_file_if_matches(
             &fixture.db,
             &realize_types::Path::parse("foo")?,
             3,
