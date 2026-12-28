@@ -15,7 +15,6 @@ use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
-use tokio::task;
 
 /// File content, returned by [FileSystem::file_content].
 ///
@@ -63,35 +62,38 @@ struct FilesystemState {
 impl Filesystem {
     /// Create a new Filesystems with the database at the given path.
     pub(crate) async fn with_db(db: Arc<GlobalDatabase>) -> Result<Arc<Self>, anyhow::Error> {
-        task::spawn_blocking(move || {
-            let mut arena_fs = HashMap::new();
-            let globals;
-            let prefixes;
-            let txn = db.begin_write()?;
-            {
-                let mut path_table = txn.path_table()?;
-                if path_table.get(Inode::ROOT)?.is_none() {
-                    path_table.insert(Inode::ROOT, Holder::with_content(PathTableEntry::new())?)?;
+        let state = db
+            .write_with(move |txn| {
+                let mut arena_fs = HashMap::new();
+                let globals;
+                let prefixes;
+                {
+                    let mut path_table = txn.path_table()?;
+                    if path_table.get(Inode::ROOT)?.is_none() {
+                        path_table
+                            .insert(Inode::ROOT, Holder::with_content(PathTableEntry::new())?)?;
+                    }
+
+                    let arena_table = txn.arena_table()?;
+                    build_missing_arena_fs(&arena_table, &mut arena_fs)?;
+
+                    prefixes = build_prefix_map(&arena_table)?;
+                    globals = build_globals(&path_table)?;
                 }
+                txn.commit()?;
 
-                let arena_table = txn.arena_table()?;
-                build_missing_arena_fs(&arena_table, &mut arena_fs)?;
-
-                prefixes = build_prefix_map(&arena_table)?;
-                globals = build_globals(&path_table)?;
-            }
-            txn.commit()?;
-
-            Ok::<_, anyhow::Error>(Arc::new(Self {
-                db,
-                state: RwLock::new(FilesystemState {
+                Ok::<_, anyhow::Error>(FilesystemState {
                     arena_fs,
                     prefixes,
                     globals,
-                }),
-            }))
-        })
-        .await?
+                })
+            })
+            .await?;
+
+        Ok(Arc::new(Self {
+            db,
+            state: RwLock::new(state),
+        }))
     }
 
     /// Lists arenas available in this database
@@ -130,40 +132,39 @@ impl Filesystem {
         let this = Arc::clone(self);
         let datadir = datadir.to_path_buf();
 
-        task::spawn_blocking(move || {
-            let txn = this.db.begin_write()?;
+        self.db
+            .write_with(move |txn| {
+                let prefixes;
+                let globals;
+                {
+                    let mut arena_table = txn.arena_table()?;
+                    let mut path_table = txn.path_table()?;
+                    let mut pathid_range_table = txn.pathid_range_table()?;
 
-            let prefixes;
-            let globals;
-            {
-                let mut arena_table = txn.arena_table()?;
-                let mut path_table = txn.path_table()?;
-                let mut pathid_range_table = txn.pathid_range_table()?;
+                    add_arena_to_database(
+                        &mut arena_table,
+                        &mut path_table,
+                        &mut pathid_range_table,
+                        arena,
+                        &datadir,
+                    )?;
 
-                add_arena_to_database(
-                    &mut arena_table,
-                    &mut path_table,
-                    &mut pathid_range_table,
-                    arena,
-                    &datadir,
-                )?;
+                    prefixes = build_prefix_map(&arena_table)?;
+                    globals = build_globals(&path_table)?;
+                }
+                let db = ArenaDatabase::open(arena, datadir)?;
+                let fs = ArenaFilesystem::new(Arc::clone(&db));
 
-                prefixes = build_prefix_map(&arena_table)?;
-                globals = build_globals(&path_table)?;
-            }
-            let db = ArenaDatabase::open(arena, datadir)?;
-            let fs = ArenaFilesystem::new(Arc::clone(&db));
+                txn.commit()?;
 
-            txn.commit()?;
+                let mut state = this.state.write().unwrap();
+                state.arena_fs.insert(arena, fs);
+                state.prefixes = prefixes;
+                state.globals = globals;
 
-            let mut state = this.state.write().unwrap();
-            state.arena_fs.insert(arena, fs);
-            state.prefixes = prefixes;
-            state.globals = globals;
-
-            Ok(db)
-        })
-        .await?
+                Ok(db)
+            })
+            .await
     }
 
     /// Remove arena from the global database and from this instance.
@@ -175,27 +176,27 @@ impl Filesystem {
     /// [ArenaDatabase] is still usable.
     pub(crate) async fn remove_arena(self: &Arc<Self>, arena: Arena) -> Result<(), StorageError> {
         let this = Arc::clone(self);
-        task::spawn_blocking(move || {
-            let txn = this.db.begin_write()?;
-            let prefixes;
-            let globals;
-            {
-                let mut arena_table = txn.arena_table()?;
-                let mut path_table = txn.path_table()?;
-                remove_arena_from_database(&mut arena_table, &mut path_table, arena)?;
-                prefixes = build_prefix_map(&arena_table)?;
-                globals = build_globals(&path_table)?;
-            }
-            txn.commit()?;
+        self.db
+            .write_with(move |txn| {
+                let prefixes;
+                let globals;
+                {
+                    let mut arena_table = txn.arena_table()?;
+                    let mut path_table = txn.path_table()?;
+                    remove_arena_from_database(&mut arena_table, &mut path_table, arena)?;
+                    prefixes = build_prefix_map(&arena_table)?;
+                    globals = build_globals(&path_table)?;
+                }
+                txn.commit()?;
 
-            let mut lock = this.state.write().unwrap();
-            lock.prefixes = prefixes;
-            lock.globals = globals;
-            lock.arena_fs.remove(&arena);
+                let mut lock = this.state.write().unwrap();
+                lock.prefixes = prefixes;
+                lock.globals = globals;
+                lock.arena_fs.remove(&arena);
 
-            Ok(())
-        })
-        .await?
+                Ok(())
+            })
+            .await
     }
 
     /// Convert a [GlobalTreeLoc] into an arena or global location.
