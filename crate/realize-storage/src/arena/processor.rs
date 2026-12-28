@@ -53,13 +53,14 @@ impl StorageJobProcessor {
     ) -> anyhow::Result<()> {
         let this = Arc::clone(self);
         self.tasks
-            .spawn_blocking(move || {
+            .spawn(async move {
                 if !matches!(job, StorageJob::External(_)) {
                     log::info!("[{}] Job #{job_id} Starting {job:?}", this.db.tag());
                 }
-                if let Some(status) = process_job(&this.db, job) {
+                if let Some(status) = process_job(&this.db, job).await {
                     this.engine
-                        .job_finished(job_id, status.map_err(|e| e.into()))?;
+                        .job_finished(job_id, status.map_err(|e| e.into()))
+                        .await?;
                 }
                 Ok::<(), anyhow::Error>(())
             })
@@ -69,7 +70,7 @@ impl StorageJobProcessor {
     }
 }
 
-pub(crate) fn process_job(
+pub(crate) async fn process_job(
     db: &Arc<ArenaDatabase>,
     job: StorageJob,
 ) -> Option<Result<JobStatus, StorageError>> {
@@ -78,36 +79,38 @@ pub(crate) fn process_job(
         StorageJob::Unrealize {
             pathid,
             indexed_hash: hash,
-        } => Some(unrealize(db, pathid, hash)),
-        StorageJob::Realize { pathid, hash } => Some(realize(db, pathid, hash)),
-        StorageJob::ProtectBlob(pathid) => Some(set_protected(db, pathid, true)),
-        StorageJob::UnprotectBlob(pathid) => Some(set_protected(db, pathid, false)),
+        } => Some(unrealize(db, pathid, hash).await),
+        StorageJob::Realize { pathid, hash } => Some(realize(db, pathid, hash).await),
+        StorageJob::ProtectBlob(pathid) => Some(set_protected(db, pathid, true).await),
+        StorageJob::UnprotectBlob(pathid) => Some(set_protected(db, pathid, false).await),
     }
 }
 
-fn set_protected(
+async fn set_protected(
     db: &Arc<ArenaDatabase>,
     pathid: PathId,
     protected: bool,
 ) -> Result<JobStatus, StorageError> {
-    let txn = db.begin_write()?;
-    {
-        let tree = txn.read_tree()?;
-        let mut blobs = txn.write_blobs()?;
-        let mut dirty = txn.write_dirty()?;
-        blobs.move_to_queue(
-            &tree,
-            &mut dirty,
-            pathid,
-            if protected {
-                LruQueueId::Protected
-            } else {
-                LruQueueId::Cached
-            },
-        )?;
-    }
-    txn.commit()?;
-    Ok(JobStatus::Done)
+    db.write_with(move |txn| {
+        {
+            let tree = txn.read_tree()?;
+            let mut blobs = txn.write_blobs()?;
+            let mut dirty = txn.write_dirty()?;
+            blobs.move_to_queue(
+                &tree,
+                &mut dirty,
+                pathid,
+                if protected {
+                    LruQueueId::Protected
+                } else {
+                    LruQueueId::Cached
+                },
+            )?;
+        }
+        txn.commit()?;
+        Ok(JobStatus::Done)
+    })
+    .await
 }
 
 /// Move a file from the filesystem to the cache.
@@ -115,51 +118,70 @@ fn set_protected(
 /// Gives up and returns [JobStatus::Abandoned] if the current
 /// versions in the cache or the current version in the index
 /// don't match `hash`.
-fn unrealize(
+async fn unrealize(
     db: &Arc<ArenaDatabase>,
     pathid: PathId,
     hash: Hash,
 ) -> Result<JobStatus, StorageError> {
-    let realpath: PathBuf;
-    let cachepath: PathBuf;
     let _guard = db.cache().inhibit_watcher();
-    let txn = db.begin_write()?;
-    {
-        let mut tree = txn.write_tree()?;
-        let mut cache = txn.write_cache()?;
-        let indexed = match cache.index_entry_at_pathid(pathid)? {
-            Some(v) => v,
-            None => return Ok(JobStatus::Abandoned("not_indexed")),
-        };
-        if indexed.hash != hash {
-            return Ok(JobStatus::Abandoned("indexed_hash_mismatch"));
-        }
-        let mut blobs = txn.write_blobs()?;
-        let mut history = txn.write_history()?;
-        let mut dirty = txn.write_dirty()?;
-        let marks = txn.read_marks()?;
-        match cache.unrealize(
-            &mut tree,
-            &mut blobs,
-            &mut history,
-            &mut dirty,
-            &marks,
-            pathid,
-        ) {
-            Ok((s, d)) => {
-                realpath = s;
-                cachepath = d;
-            }
-            Err(StorageError::DatabaseOutdated(_)) => {
-                return Ok(JobStatus::Abandoned("file_version_mismatch"));
-            }
-            Err(StorageError::NoPeers) => {
-                return Ok(JobStatus::Abandoned("not_in_cache"));
-            }
-            Err(err) => return Err(err),
-        }
+    enum Ret {
+        Abandon(&'static str),
+        Continue(PathBuf, PathBuf),
     }
-    txn.commit()?;
+    let ret = db
+        .write_with({
+            let hash = hash.clone();
+
+            move |txn| -> Result<Ret, StorageError> {
+                let realpath: PathBuf;
+                let cachepath: PathBuf;
+                {
+                    let mut tree = txn.write_tree()?;
+                    let mut cache = txn.write_cache()?;
+                    let indexed = match cache.index_entry_at_pathid(pathid)? {
+                        Some(v) => v,
+                        None => return Ok(Ret::Abandon("not_indexed")),
+                    };
+                    if indexed.hash != hash {
+                        return Ok(Ret::Abandon("indexed_hash_mismatch"));
+                    }
+                    let mut blobs = txn.write_blobs()?;
+                    let mut history = txn.write_history()?;
+                    let mut dirty = txn.write_dirty()?;
+                    let marks = txn.read_marks()?;
+                    match cache.unrealize(
+                        &mut tree,
+                        &mut blobs,
+                        &mut history,
+                        &mut dirty,
+                        &marks,
+                        pathid,
+                    ) {
+                        Ok((s, d)) => {
+                            realpath = s;
+                            cachepath = d;
+                        }
+                        Err(StorageError::DatabaseOutdated(_)) => {
+                            return Ok(Ret::Abandon("file_version_mismatch"));
+                        }
+                        Err(StorageError::NoPeers) => {
+                            return Ok(Ret::Abandon("not_in_cache"));
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
+                txn.commit()?;
+
+                Ok(Ret::Continue(realpath, cachepath))
+            }
+        })
+        .await?;
+    let (realpath, cachepath) = match ret {
+        Ret::Abandon(cause) => {
+            return Ok(JobStatus::Abandoned(cause));
+        }
+        Ret::Continue(s, d) => (s, d),
+    };
 
     let tag = db.tag();
 
@@ -174,8 +196,7 @@ fn unrealize(
     // the code from running - especially cache eviction. The
     // check for existence is there to make sure the blob was not
     // already evicted.
-    let txn = db.begin_write()?;
-    {
+    db.write_with(move |txn| -> Result<(), StorageError> {
         let blobs = txn.read_blobs()?;
         if blobs
             .get_with_blobid(BlobId::from_pathid(pathid))?
@@ -189,10 +210,13 @@ fn unrealize(
             );
             std::fs::remove_file(&realpath)?;
         }
-    }
-    log::info!("[{tag}] Unrealized pathid {pathid} {hash} from {realpath:?}",);
+        log::info!("[{tag}] Unrealized pathid {pathid} {hash} from {realpath:?}",);
 
-    return Ok(JobStatus::Done);
+        Ok(())
+    })
+    .await?;
+
+    Ok(JobStatus::Done)
 }
 
 /// Move a file from the cache to the filesystem.
@@ -205,72 +229,81 @@ fn unrealize(
 ///
 /// A `index_hash` value of `None` means that the file must not
 /// exit. If it exists, realize gives up and returns false.
-fn realize(db: &Arc<ArenaDatabase>, pathid: PathId, hash: Hash) -> Result<JobStatus, StorageError> {
+async fn realize(
+    db: &Arc<ArenaDatabase>,
+    pathid: PathId,
+    hash: Hash,
+) -> Result<JobStatus, StorageError> {
     let tag = db.tag();
-    let source: PathBuf;
-    let dest: PathBuf;
     let _guard = db.cache().inhibit_watcher();
-    let txn = db.begin_write()?;
-    {
-        let mut tree = txn.write_tree()?;
-        let mut cache = txn.write_cache()?;
-        let entry = match cache.file_at_pathid(pathid)? {
-            Some(e) => e,
-            None => {
-                return Ok(JobStatus::Abandoned("cache_entry"));
+    let status = db
+        .write_with(move |txn| -> Result<JobStatus, StorageError> {
+            let source: PathBuf;
+            let dest: PathBuf;
+            {
+                let mut tree = txn.write_tree()?;
+                let mut cache = txn.write_cache()?;
+                let entry = match cache.file_at_pathid(pathid)? {
+                    Some(e) => e,
+                    None => {
+                        return Ok(JobStatus::Abandoned("cache_entry"));
+                    }
+                };
+                if !entry.version.matches_hash(&hash) {
+                    return Ok(JobStatus::Abandoned("cache_version"));
+                }
+                if entry.is_local() {
+                    return Ok(JobStatus::Abandoned("already_realized"));
+                }
+
+                let mut blobs = txn.write_blobs()?;
+                let blobinfo = match blobs.get(&tree, pathid)? {
+                    Some(b) => b,
+                    None => return Ok(JobStatus::Abandoned("no_blob")),
+                };
+                if !blobinfo.version.matches_hash(&hash) {
+                    return Ok(JobStatus::Abandoned("blob_version"));
+                }
+                if !blobinfo.verified {
+                    return Ok(JobStatus::Abandoned("not_verified"));
+                }
+                let mut history = txn.write_history()?;
+                let mut dirty = txn.write_dirty()?;
+                (source, dest) = cache.realize(
+                    &mut tree,
+                    &mut blobs,
+                    &mut dirty,
+                    blobinfo.blobid,
+                    Version::Indexed(hash.clone()),
+                )?;
+                // TODO: should it be report_available?
+                history.report_added(&tree.backtrack(pathid)?, None)?;
+
+                if dest.exists() {
+                    return Ok(JobStatus::Abandoned("file_exists"));
+                }
+
+                // Set mtime on source (best effort)
+                let f = File::open(&source)?;
+                let _ = f.set_modified(entry.mtime.as_system_time());
             }
-        };
-        if !entry.version.matches_hash(&hash) {
-            return Ok(JobStatus::Abandoned("cache_version"));
-        }
-        if entry.is_local() {
-            return Ok(JobStatus::Abandoned("already_realized"));
-        }
+            if let Some(parent) = dest.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::rename(&source, &dest)?;
+            let ret = txn.commit();
+            if !ret.is_ok() {
+                // Commit didn't work; try to revert the file change
+                std::fs::rename(&dest, &source)?;
+            }
+            ret?;
+            log::info!("[{tag}] Realized pathid {pathid} {hash} as {dest:?}");
 
-        let mut blobs = txn.write_blobs()?;
-        let blobinfo = match blobs.get(&tree, pathid)? {
-            Some(b) => b,
-            None => return Ok(JobStatus::Abandoned("no_blob")),
-        };
-        if !blobinfo.version.matches_hash(&hash) {
-            return Ok(JobStatus::Abandoned("blob_version"));
-        }
-        if !blobinfo.verified {
-            return Ok(JobStatus::Abandoned("not_verified"));
-        }
-        let mut history = txn.write_history()?;
-        let mut dirty = txn.write_dirty()?;
-        (source, dest) = cache.realize(
-            &mut tree,
-            &mut blobs,
-            &mut dirty,
-            blobinfo.blobid,
-            Version::Indexed(hash.clone()),
-        )?;
-        // TODO: should it be report_available?
-        history.report_added(&tree.backtrack(pathid)?, None)?;
+            Ok(JobStatus::Done)
+        })
+        .await?;
 
-        if dest.exists() {
-            return Ok(JobStatus::Abandoned("file_exists"));
-        }
-
-        // Set mtime on source (best effort)
-        let f = File::open(&source)?;
-        let _ = f.set_modified(entry.mtime.as_system_time());
-    }
-    if let Some(parent) = dest.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::rename(&source, &dest)?;
-    let ret = txn.commit();
-    if !ret.is_ok() {
-        // Commit didn't work; try to revert the file change
-        std::fs::rename(&dest, &source)?;
-    }
-    ret?;
-    log::info!("[{tag}] Realized pathid {pathid} {hash} as {dest:?}");
-
-    Ok(JobStatus::Done)
+    Ok(status)
 }
 
 #[cfg(test)]
@@ -336,7 +369,8 @@ mod tests {
         }
 
         fn add_to_cache(&self, path_str: &str, hash: &Hash, size: u64) -> anyhow::Result<()> {
-            self.cache.update(
+            crate::arena::update::apply(
+                &self.db,
                 Peer::from("peer"),
                 Notification::Add {
                     arena: self.arena,
@@ -372,16 +406,17 @@ mod tests {
             index::indexed_file(&self.db, &Path::parse(path_str)?)
         }
 
-        fn open_blob(&self, path_str: &str) -> anyhow::Result<Blob> {
+        async fn open_blob(&self, path_str: &str) -> anyhow::Result<Blob> {
             Ok(self
                 .cache
-                .file_content(Path::parse(path_str)?)?
+                .file_content(Path::parse(path_str)?)
+                .await?
                 .blob()
                 .unwrap())
         }
 
         async fn read_blob_content(&self, path_str: &str) -> anyhow::Result<String> {
-            let mut blob = self.open_blob(path_str)?;
+            let mut blob = self.open_blob(path_str).await?;
             let mut buf = String::new();
             blob.read_to_string(&mut buf).await?;
 
@@ -397,14 +432,9 @@ mod tests {
         async fn process_job(&self, job: StorageJob) -> anyhow::Result<Option<JobStatus>> {
             let tag = self.db.tag();
             log::debug!("[{tag}] process_job({job:?})");
-            let db = Arc::clone(&self.db);
-            tokio::task::spawn_blocking(move || {
-                let status = process_job(&db, job).transpose()?;
-
-                log::debug!("[{tag}] -> {status:?}");
-                Ok::<Option<JobStatus>, anyhow::Error>(status)
-            })
-            .await?
+            let status = process_job(&self.db, job).await.transpose()?;
+            log::debug!("[{tag}] -> {status:?}");
+            Ok(status)
         }
 
         async fn unrealize(&self, path: Path, hash: Hash) -> anyhow::Result<JobStatus> {
@@ -485,7 +515,7 @@ mod tests {
         fixture.add_to_cache("dir/test.txt", &hash, 4)?;
         let pathid = fixture.pathid(&path)?;
         {
-            let mut blob = fixture.cache.file_content(pathid)?.blob().unwrap();
+            let mut blob = fixture.cache.file_content(pathid).await?.blob().unwrap();
             blob.update(0, b"test").await?;
             assert!(blob.verify().await?);
         }
@@ -523,7 +553,7 @@ mod tests {
         fixture.add_to_cache("test.txt", &hash, 4)?;
         let pathid = fixture.pathid(&path)?;
         {
-            let mut blob = fixture.cache.file_content(pathid)?.blob().unwrap();
+            let mut blob = fixture.cache.file_content(pathid).await?.blob().unwrap();
             blob.update(0, b"test").await?;
             assert!(blob.verify().await?);
         }
@@ -548,7 +578,7 @@ mod tests {
         fixture.add_to_cache("test.txt", &hash, 4)?;
         let pathid = fixture.pathid(&path)?;
         {
-            let mut blob = fixture.cache.file_content(pathid)?.blob().unwrap();
+            let mut blob = fixture.cache.file_content(pathid).await?.blob().unwrap();
             blob.update(0, b"test").await?;
             blob.update_db().await?; // complete, but not verified
         }
@@ -587,7 +617,7 @@ mod tests {
         fixture.add_to_cache("test.txt", &hash, 4)?;
         let pathid = fixture.pathid(&path)?;
         {
-            let mut blob = fixture.cache.file_content(pathid)?.blob().unwrap();
+            let mut blob = fixture.cache.file_content(pathid).await?.blob().unwrap();
             blob.update(0, b"test").await?;
             blob.update_db().await?;
         }
