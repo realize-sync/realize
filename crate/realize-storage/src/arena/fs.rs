@@ -533,7 +533,8 @@ impl ArenaFilesystem {
                 {
                     let mut blobs = txn.write_blobs()?;
                     let mut tree = txn.write_tree()?;
-                    blobs.empty_cache(&mut tree)?;
+                    let mut dirty = txn.write_dirty()?;
+                    blobs.empty_cache(&mut tree, &mut dirty)?;
                 }
                 txn.commit()?;
 
@@ -549,7 +550,8 @@ impl ArenaFilesystem {
                 {
                     let mut blobs = txn.write_blobs()?;
                     let mut tree = txn.write_tree()?;
-                    blobs.empty_trash(&mut tree)?;
+                    let mut dirty = txn.write_dirty()?;
+                    blobs.empty_trash(&mut tree, &mut dirty)?;
                 }
                 txn.commit()?;
 

@@ -107,11 +107,12 @@ async fn cleanup_expired(
             {
                 let mut tree = txn.write_tree()?;
                 let mut blobs = txn.write_blobs()?;
+                let mut dirty = txn.write_dirty()?;
                 if let Some(trash_expiration) = trash_expiration {
-                    blobs.expire(&mut tree, trash_expiration, LruQueueId::Archived)?;
+                    blobs.expire(&mut tree, &mut dirty, trash_expiration, LruQueueId::Archived)?;
                 }
                 if let Some(expiration) = expiration {
-                    blobs.expire(&mut tree, expiration, LruQueueId::Cached)?;
+                    blobs.expire(&mut tree, &mut dirty, expiration, LruQueueId::Cached)?;
                 }
             }
             txn.commit()?;
@@ -190,7 +191,8 @@ async fn check_limits(
                 {
                     let mut blobs = txn.write_blobs()?;
                     let mut tree = txn.write_tree()?;
-                    blobs.cleanup(&mut tree, evictable_target)?;
+                    let mut dirty = txn.write_dirty()?;
+                    blobs.cleanup(&mut tree, &mut dirty, evictable_target)?;
 
                     log::info!(
                         "[{tag}] Usage went from {usage:?} to {:?} after cleanup",

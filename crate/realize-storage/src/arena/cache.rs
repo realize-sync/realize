@@ -516,7 +516,7 @@ impl<'a> WritableOpenCache<'a> {
             e.version
         );
 
-        self.archive_local_file(tree, blobs, &path, &e)?;
+        self.archive_local_file(tree, blobs, dirty, &path, &e)?;
         self.rm_default_file_entry(tree, blobs, dirty, pathid)?;
         history.report_removed(&path, &e.version)?;
 
@@ -626,7 +626,7 @@ impl<'a> WritableOpenCache<'a> {
                         return Err(StorageError::AlreadyExists);
                     }
                     if e.is_local() {
-                        self.archive_local_file(tree, blobs, &dest_path, e)?;
+                        self.archive_local_file(tree, blobs, dirty, &dest_path, e)?;
                     }
                 }
                 if source_entry.is_local() {
@@ -861,7 +861,7 @@ impl<'a> WritableOpenCache<'a> {
             if let Some(prev) = &prev
                 && prev.matches_file(path.within(self.datadir()))
             {
-                self.archive_local_file(tree, blobs, path, prev)?;
+                self.archive_local_file(tree, blobs, dirty, path, prev)?;
             }
             self.write_default_file_entry(tree, blobs, dirty, pathid, &entry)?;
         }
@@ -991,7 +991,7 @@ impl<'a> WritableOpenCache<'a> {
         dirty: &mut WritableOpenDirty,
         pathid: PathId,
     ) -> Result<(), StorageError> {
-        blobs.delete(tree, BlobId::from_pathid(pathid))?;
+        blobs.delete(tree, dirty, BlobId::from_pathid(pathid))?;
 
         // This entry is the outside world view of the file, so
         // changes should be reported.
@@ -1007,11 +1007,9 @@ impl<'a> WritableOpenCache<'a> {
         tree: &mut WritableOpenTree,
         pathid: PathId,
         peer: Peer,
-    ) -> Result<(), StorageError> {
+    ) -> Result<bool, StorageError> {
         // Remove the entry
-        tree.remove_and_decref(pathid, &mut self.table, (pathid, Layer::Remote(peer)))?;
-
-        Ok(())
+        tree.remove_and_decref(pathid, &mut self.table, (pathid, Layer::Remote(peer)))
     }
 
     /// Archive the local file of the entry if it exists.
@@ -1019,6 +1017,7 @@ impl<'a> WritableOpenCache<'a> {
         &self,
         tree: &mut WritableOpenTree,
         blobs: &mut WritableOpenBlob,
+        dirty: &mut WritableOpenDirty,
         loc: L,
         entry: &FileTableEntry,
     ) -> Result<(), StorageError> {
@@ -1035,7 +1034,7 @@ impl<'a> WritableOpenCache<'a> {
                         "[{}]@local archiving of {realpath:?} failed: {err:?}",
                         self.tag
                     );
-                    blobs.delete(tree, blobid)?;
+                    blobs.delete(tree, dirty, blobid)?;
                 } else {
                     log::debug!(
                         "[{}]@local {realpath:?} archived as blob {blobid}",
@@ -1094,6 +1093,7 @@ impl<'a> WritableOpenCache<'a> {
     {
         let path = path.as_ref();
         if let Some(pathid) = tree.resolve(path)? {
+            let mut peer_removed = false;
             if let Some(e) = peer_file_entry(&self.table, pathid, Some(peer))?
                 && e.version.matches_hash(old_hash)
             {
@@ -1102,8 +1102,9 @@ impl<'a> WritableOpenCache<'a> {
                     self.tag
                 );
 
-                self.rm_peer_file_entry(tree, pathid, peer)?;
+                peer_removed = self.rm_peer_file_entry(tree, pathid, peer)?;
             }
+            let mut default_removed = false;
             if !dropped {
                 if let Some(e) = peer_file_entry(&self.table, pathid, None)?
                     && e.version.matches_hash(old_hash)
@@ -1115,10 +1116,11 @@ impl<'a> WritableOpenCache<'a> {
                     let realpath = path.within(self.datadir());
                     if e.matches_file(&realpath) {
                         log::debug!("[{}]@local archive {realpath:?}", self.tag);
-                        self.archive_local_file(tree, blobs, path, &e)?;
+                        self.archive_local_file(tree, blobs, dirty, path, &e)?;
                     }
                     let parent = tree.parent(pathid)?;
                     self.rm_default_file_entry(tree, blobs, dirty, pathid)?;
+                    default_removed = true;
                     if let Some(parent) = parent {
                         // Get rid of unnecessary parent dirs. This only happens when
                         // files are removed due to remote notifications and when
@@ -1126,6 +1128,19 @@ impl<'a> WritableOpenCache<'a> {
                         delete_empty_remote_dir(&self.cache, &mut self.table, tree, parent)?;
                     }
                 }
+            }
+            if peer_removed
+                && !default_removed
+                && peer_file_entry(&self.table, pathid, None)?.is_some()
+            {
+                dirty.mark_dirty(
+                    pathid,
+                    if dropped {
+                        "drop_from_peer"
+                    } else {
+                        "remove_from_peer"
+                    },
+                )?;
             }
         }
 
@@ -1151,7 +1166,7 @@ impl<'a> WritableOpenCache<'a> {
             pathids.push(pathid);
         }
         for pathid in pathids {
-            self.rm_peer_file_entry(tree, pathid, peer)?;
+            let peer_removed = self.rm_peer_file_entry(tree, pathid, peer)?;
             if let Some(entry) = self.file_at_pathid(pathid)? {
                 if !entry.is_local()
                     && self
@@ -1166,6 +1181,8 @@ impl<'a> WritableOpenCache<'a> {
                     if let Some(parent) = parent {
                         delete_empty_remote_dir(&self.cache, &mut self.table, tree, parent)?;
                     }
+                } else if peer_removed {
+                    dirty.mark_dirty(pathid, "remove_from_peer")?;
                 }
             }
         }
@@ -1606,6 +1623,7 @@ impl<'a> WritableOpenCache<'a> {
             self.archive_local_file(
                 tree,
                 blobs,
+                dirty,
                 &tree.backtrack(info.blobid.pathid())?,
                 original,
             )?;
@@ -1638,7 +1656,7 @@ impl<'a> WritableOpenCache<'a> {
             && original.is_local()
         {
             let path = tree.backtrack(pathid)?;
-            self.archive_local_file(tree, blobs, &path, original)?;
+            self.archive_local_file(tree, blobs, dirty, &path, original)?;
 
             // Report it added (replaced) so other peers are aware
             // of the user's decision, and then immediately drop
@@ -7904,6 +7922,301 @@ mod tests {
         );
 
         assert!(matches!(result, Err(StorageError::UnknownVersion)));
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn notify_dropped_marks_dirty_and_cancels_unrealize_job() -> anyhow::Result<()> {
+        use crate::arena::job::JobExt;
+        use crate::arena::types::StorageJob;
+
+        let arena = test_arena();
+        let fixture = Fixture::setup_with_arena(arena)?;
+        let peer = test_peer();
+        let file_path = Path::parse("local_and_remote.txt")?;
+        let child = fixture.datadir.child(file_path.as_str());
+        let (size, mtime, hash) = create_test_file(&child, "hello world")?;
+
+        // Index local file and mark Watch so having a remote copy schedules Unrealize.
+        let pathid = {
+            let txn = fixture.db.begin_write()?;
+            let pathid = {
+                let mut cache = txn.write_cache()?;
+                let mut tree = txn.write_tree()?;
+                let mut blobs = txn.write_blobs()?;
+                let mut history = txn.write_history()?;
+                let mut dirty = txn.write_dirty()?;
+                let mut marks = txn.write_marks()?;
+                cache.index(
+                    &mut tree,
+                    &mut blobs,
+                    &mut history,
+                    &mut dirty,
+                    &file_path,
+                    size,
+                    mtime,
+                    hash.clone(),
+                )?;
+                marks.set(&mut tree, &mut dirty, &file_path, crate::Mark::Watch)?;
+                tree.expect(&file_path)?
+            };
+            txn.commit()?;
+            pathid
+        };
+
+        // Peer announces the same hash -> creates Unrealize job.
+        update::apply(
+            &fixture.db,
+            peer,
+            Notification::Add {
+                arena,
+                index: 1,
+                path: file_path.clone(),
+                mtime,
+                size,
+                hash: hash.clone(),
+            },
+        )?;
+
+        {
+            let txn = fixture.db.begin_read()?;
+            let job = txn.read_jobs()?.get(&txn.read_tree()?, &file_path)?;
+            assert_eq!(
+                Some(StorageJob::Unrealize {
+                    pathid,
+                    indexed_hash: hash.clone(),
+                }),
+                job.map(|e| e.job)
+            );
+        }
+
+        fixture.clear_dirty()?;
+
+        // Peer drops the file -> must mark dirty and cancel the obsolete Unrealize job.
+        update::apply(
+            &fixture.db,
+            peer,
+            Notification::Drop {
+                arena,
+                index: 2,
+                path: file_path.clone(),
+                old_hash: hash,
+            },
+        )?;
+
+        assert_eq!(HashSet::from([file_path.clone()]), fixture.dirty_paths()?);
+        {
+            let txn = fixture.db.begin_read()?;
+            assert_eq!(None, txn.read_jobs()?.get(&txn.read_tree()?, &file_path)?);
+        }
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ignored_drop_does_not_mark_dirty() -> anyhow::Result<()> {
+        let arena = test_arena();
+        let fixture = Fixture::setup_with_arena(arena)?;
+        let peer = test_peer();
+        let file_path = Path::parse("file.txt")?;
+
+        update::apply(
+            &fixture.db,
+            peer,
+            Notification::Add {
+                arena,
+                index: 1,
+                path: file_path.clone(),
+                mtime: test_time(),
+                size: 100,
+                hash: Hash([1u8; 32]),
+            },
+        )?;
+        fixture.clear_dirty()?;
+
+        // Drop with wrong hash is ignored and must not mark dirty.
+        update::apply(
+            &fixture.db,
+            peer,
+            Notification::Drop {
+                arena,
+                index: 2,
+                path: file_path.clone(),
+                old_hash: Hash([2u8; 32]),
+            },
+        )?;
+
+        assert_eq!(HashSet::new(), fixture.dirty_paths()?);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn catchup_peer_removal_marks_local_file_dirty_and_cancels_unrealize()
+    -> anyhow::Result<()> {
+        use crate::arena::job::JobExt;
+        use crate::arena::types::StorageJob;
+
+        let arena = test_arena();
+        let fixture = Fixture::setup_with_arena(arena)?;
+        let peer = test_peer();
+        let file_path = Path::parse("catchup_local.txt")?;
+        let child = fixture.datadir.child(file_path.as_str());
+        let (size, mtime, hash) = create_test_file(&child, "hello catchup")?;
+
+        let pathid = {
+            let txn = fixture.db.begin_write()?;
+            let pathid = {
+                let mut cache = txn.write_cache()?;
+                let mut tree = txn.write_tree()?;
+                let mut blobs = txn.write_blobs()?;
+                let mut history = txn.write_history()?;
+                let mut dirty = txn.write_dirty()?;
+                let mut marks = txn.write_marks()?;
+                cache.index(
+                    &mut tree,
+                    &mut blobs,
+                    &mut history,
+                    &mut dirty,
+                    &file_path,
+                    size,
+                    mtime,
+                    hash.clone(),
+                )?;
+                marks.set(&mut tree, &mut dirty, &file_path, crate::Mark::Watch)?;
+                tree.expect(&file_path)?
+            };
+            txn.commit()?;
+            pathid
+        };
+
+        update::apply(
+            &fixture.db,
+            peer,
+            Notification::Add {
+                arena,
+                index: 1,
+                path: file_path.clone(),
+                mtime,
+                size,
+                hash: hash.clone(),
+            },
+        )?;
+
+        {
+            let txn = fixture.db.begin_read()?;
+            let job = txn.read_jobs()?.get(&txn.read_tree()?, &file_path)?;
+            assert_eq!(
+                Some(StorageJob::Unrealize {
+                    pathid,
+                    indexed_hash: hash,
+                }),
+                job.map(|e| e.job)
+            );
+        }
+
+        fixture.clear_dirty()?;
+
+        // Peer completes catchup without the file -> peer entry removed, local file marked dirty
+        // and Unrealize job cancelled.
+        {
+            let txn = fixture.db.begin_write()?;
+            {
+                let mut cache = txn.write_cache()?;
+                let mut tree = txn.write_tree()?;
+                let mut blobs = txn.write_blobs()?;
+                let mut dirty = txn.write_dirty()?;
+                cache.catchup_start(peer)?;
+                cache.catchup_complete(&mut tree, &mut blobs, &mut dirty, peer)?;
+            }
+            txn.commit()?;
+        }
+
+        assert_eq!(HashSet::from([file_path.clone()]), fixture.dirty_paths()?);
+        {
+            let txn = fixture.db.begin_read()?;
+            assert_eq!(None, txn.read_jobs()?.get(&txn.read_tree()?, &file_path)?);
+        }
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn blob_eviction_replaces_protect_job_with_download() -> anyhow::Result<()> {
+        use crate::arena::job::JobExt;
+        use crate::arena::types::StorageJob;
+        use crate::Job;
+
+        let arena = test_arena();
+        let fixture = Fixture::setup_with_arena(arena)?;
+        let peer = test_peer();
+        let file_path = Path::parse("evict_me.txt")?;
+        let hash = Hash([7u8; 32]);
+
+        // Add remote file and create an unprotected blob (Cached queue).
+        update::apply(
+            &fixture.db,
+            peer,
+            Notification::Add {
+                arena,
+                index: 1,
+                path: file_path.clone(),
+                mtime: test_time(),
+                size: 100,
+                hash: hash.clone(),
+            },
+        )?;
+        let pathid = {
+            let txn = fixture.db.begin_write()?;
+            let pathid = {
+                let mut tree = txn.write_tree()?;
+                let mut blobs = txn.write_blobs()?;
+                let mut dirty = txn.write_dirty()?;
+                let mut marks = txn.write_marks()?;
+                blobs.create(&mut tree, &marks, &file_path, &hash, 100)?;
+                // Marking Keep while blob is in Cached queue schedules ProtectBlob.
+                marks.set(&mut tree, &mut dirty, &file_path, crate::Mark::Keep)?;
+                tree.expect(&file_path)?
+            };
+            txn.commit()?;
+            pathid
+        };
+
+        {
+            let txn = fixture.db.begin_read()?;
+            assert_eq!(
+                Some(StorageJob::ProtectBlob(pathid)),
+                txn.read_jobs()?
+                    .get(&txn.read_tree()?, &file_path)?
+                    .map(|e| e.job)
+            );
+        }
+
+        fixture.clear_dirty()?;
+
+        // Evict the unprotected blob -> must mark dirty and transition job to Download.
+        {
+            let txn = fixture.db.begin_write()?;
+            {
+                let mut tree = txn.write_tree()?;
+                let mut blobs = txn.write_blobs()?;
+                let mut dirty = txn.write_dirty()?;
+                blobs.cleanup(&mut tree, &mut dirty, 0)?;
+            }
+            txn.commit()?;
+        }
+
+        assert_eq!(HashSet::from([file_path.clone()]), fixture.dirty_paths()?);
+        {
+            let txn = fixture.db.begin_read()?;
+            assert_eq!(
+                Some(StorageJob::External(Job::Download(file_path.clone(), hash))),
+                txn.read_jobs()?
+                    .get(&txn.read_tree()?, &file_path)?
+                    .map(|e| e.job)
+            );
+        }
 
         Ok(())
     }

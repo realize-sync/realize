@@ -635,6 +635,7 @@ impl<'a> WritableOpenBlob<'a> {
     pub(crate) fn delete(
         &mut self,
         tree: &mut WritableOpenTree,
+        dirty: &mut WritableOpenDirty,
         blobid: BlobId,
     ) -> Result<(), StorageError> {
         if !self.remove_blob_entry(tree, blobid)? {
@@ -643,6 +644,9 @@ impl<'a> WritableOpenBlob<'a> {
         let blob_path = self.subsystem.blob_path(blobid);
         if blob_path.exists() {
             std::fs::remove_file(&blob_path)?;
+        }
+        if blobid.index() == 0 {
+            dirty.mark_dirty(blobid.pathid(), "blob_deleted")?;
         }
         self.report_disk_usage_changed();
 
@@ -901,21 +905,30 @@ impl<'a> WritableOpenBlob<'a> {
     }
 
     /// Delete archived blobs.
-    pub(crate) fn empty_trash(&mut self, tree: &mut WritableOpenTree) -> Result<(), StorageError> {
-        self.empty_queue(tree, LruQueueId::Archived)
+    pub(crate) fn empty_trash(
+        &mut self,
+        tree: &mut WritableOpenTree,
+        dirty: &mut WritableOpenDirty,
+    ) -> Result<(), StorageError> {
+        self.empty_queue(tree, dirty, LruQueueId::Archived)
     }
 
     /// Delete downloaded blobs.
-    pub(crate) fn empty_cache(&mut self, tree: &mut WritableOpenTree) -> Result<(), StorageError> {
-        self.empty_queue(tree, LruQueueId::Cached)
+    pub(crate) fn empty_cache(
+        &mut self,
+        tree: &mut WritableOpenTree,
+        dirty: &mut WritableOpenDirty,
+    ) -> Result<(), StorageError> {
+        self.empty_queue(tree, dirty, LruQueueId::Cached)
     }
 
     pub(crate) fn empty_queue(
         &mut self,
         tree: &mut WritableOpenTree,
+        dirty: &mut WritableOpenDirty,
         queue_id: LruQueueId,
     ) -> Result<(), StorageError> {
-        let (removed, _) = self.cleanup_queue(tree, 0, queue_id)?;
+        let (removed, _) = self.cleanup_queue(tree, dirty, 0, queue_id)?;
         if removed > 0 {
             self.report_disk_usage_changed();
         }
@@ -926,12 +939,14 @@ impl<'a> WritableOpenBlob<'a> {
     pub(crate) fn cleanup(
         &mut self,
         tree: &mut WritableOpenTree,
+        dirty: &mut WritableOpenDirty,
         target_bytes: u64,
     ) -> Result<(), StorageError> {
         let (archived_removed, remaining) =
-            self.cleanup_queue(tree, target_bytes, LruQueueId::Archived)?;
+            self.cleanup_queue(tree, dirty, target_bytes, LruQueueId::Archived)?;
         let (cached_removed, _) = self.cleanup_queue(
             tree,
+            dirty,
             target_bytes.saturating_sub(remaining),
             LruQueueId::Cached,
         )?;
@@ -949,6 +964,7 @@ impl<'a> WritableOpenBlob<'a> {
     fn cleanup_queue(
         &mut self,
         tree: &mut WritableOpenTree,
+        dirty: &mut WritableOpenDirty,
         target: u64,
         queue_id: LruQueueId,
     ) -> Result<(i32, u64), StorageError> {
@@ -981,6 +997,9 @@ impl<'a> WritableOpenBlob<'a> {
             self.remove_from_queue_update_entry(&current, &mut queue)?;
             removed_count += 1;
             tree.remove_and_decref(current_id.pathid(), &mut self.blob_table, current_id)?;
+            if current_id.index() == 0 {
+                dirty.mark_dirty(current_id.pathid(), "blob_evicted")?;
+            }
 
             // Remove the blob file
             let blob_path = self.subsystem.blob_path(current_id);
@@ -1007,6 +1026,7 @@ impl<'a> WritableOpenBlob<'a> {
     pub(crate) fn expire(
         &mut self,
         tree: &mut WritableOpenTree<'_>,
+        dirty: &mut WritableOpenDirty,
         expiration: Duration,
         queue_id: LruQueueId,
     ) -> Result<(), StorageError> {
@@ -1037,6 +1057,9 @@ impl<'a> WritableOpenBlob<'a> {
             self.remove_from_queue_update_entry(&current, &mut queue)?;
             removed_count += 1;
             tree.remove_and_decref(current_id.pathid(), &mut self.blob_table, current_id)?;
+            if current_id.index() == 0 {
+                dirty.mark_dirty(current_id.pathid(), "expired")?;
+            }
             let blob_path = self.subsystem.blob_path(current_id);
             if blob_path.exists() {
                 std::fs::remove_file(&blob_path)?;
@@ -2102,9 +2125,10 @@ mod tests {
         {
             let mut blobs = txn.write_blobs()?;
             let mut tree = txn.write_tree()?;
+            let mut dirty = txn.write_dirty()?;
 
             let pathid = tree.expect(&path)?;
-            blobs.delete(&mut tree, BlobId::from_pathid(pathid))?;
+            blobs.delete(&mut tree, &mut dirty, BlobId::from_pathid(pathid))?;
 
             assert_eq!(None, blobs.get_with_pathid(pathid)?);
 
@@ -2590,6 +2614,7 @@ mod tests {
         let marks = txn.read_marks()?;
         let mut blobs = txn.write_blobs()?;
         let mut tree = txn.write_tree()?;
+        let mut dirty = txn.write_dirty()?;
 
         let one = blobs
             .create(
@@ -2627,7 +2652,7 @@ mod tests {
                 .collect::<Result<Vec<_>, StorageError>>()?
         );
 
-        blobs.delete(&mut tree, two)?;
+        blobs.delete(&mut tree, &mut dirty, two)?;
 
         assert_eq!(
             vec![three, one],
@@ -2636,8 +2661,8 @@ mod tests {
                 .collect::<Result<Vec<_>, StorageError>>()?
         );
 
-        blobs.delete(&mut tree, one)?;
-        blobs.delete(&mut tree, three)?;
+        blobs.delete(&mut tree, &mut dirty, one)?;
+        blobs.delete(&mut tree, &mut dirty, three)?;
 
         assert!(blobs.head(LruQueueId::Cached).next().is_none());
         assert!(blobs.tail(LruQueueId::Cached).next().is_none());
@@ -2827,10 +2852,11 @@ mod tests {
                 {
                     let mut tree = txn.write_tree()?;
                     let mut blobs = txn.write_blobs()?;
+                    let mut dirty = txn.write_dirty()?;
 
                     assert!(blobs.disk_usage()?.total > 0);
 
-                    blobs.delete(&mut tree, blobid)?;
+                    blobs.delete(&mut tree, &mut dirty, blobid)?;
 
                     assert_eq!(0, blobs.disk_usage()?.total);
                 }
@@ -2882,6 +2908,7 @@ mod tests {
         {
             let mut tree = txn.write_tree()?;
             let mut blobs = txn.write_blobs()?;
+            let mut dirty = txn.write_dirty()?;
             assert_eq!(
                 DiskUsage {
                     total: DiskUsage::INODE * 4 + 4 * 4096,
@@ -2891,13 +2918,13 @@ mod tests {
                 blobs.disk_usage()?
             );
 
-            blobs.cleanup(&mut tree, 8 * 4096)?; // does nothing
+            blobs.cleanup(&mut tree, &mut dirty, 8 * 4096)?; // does nothing
             assert_eq!(
                 DiskUsage::INODE * 4 + 4 * 4096,
                 blobs.disk_usage()?.evictable
             );
 
-            blobs.cleanup(&mut tree, DiskUsage::INODE * 2 + 2 * 4096)?; // remove 2/4
+            blobs.cleanup(&mut tree, &mut dirty, DiskUsage::INODE * 2 + 2 * 4096)?; // remove 2/4
             assert_eq!(
                 DiskUsage::INODE * 2 + 2 * 4096,
                 blobs.disk_usage()?.evictable
@@ -2907,7 +2934,7 @@ mod tests {
             assert!(blobs.get(&tree, infos[2].blobid.pathid())?.is_none());
             assert!(blobs.get(&tree, infos[1].blobid.pathid())?.is_none());
 
-            blobs.cleanup(&mut tree, 0)?; // remove all
+            blobs.cleanup(&mut tree, &mut dirty, 0)?; // remove all
             assert_eq!(0, blobs.disk_usage()?.evictable);
 
             for i in 0..4 {
@@ -2933,6 +2960,7 @@ mod tests {
         let txn = fixture.begin_write()?;
         let mut tree = txn.write_tree()?;
         let mut blobs = txn.write_blobs()?;
+        let mut dirty = txn.write_dirty()?;
         let marks = txn.read_marks()?;
         for i in 0..4 {
             let path = Path::parse(format!("{i:02x}").as_str())?;
@@ -2955,6 +2983,7 @@ mod tests {
         // Clean most archives, leaving just one, the last one created
         blobs.cleanup(
             &mut tree,
+            &mut dirty,
             (du.evictable - du.archived) + (du.archived / 8 + 1),
         )?;
 
@@ -2973,7 +3002,7 @@ mod tests {
         }
 
         // Now clean up everything
-        blobs.cleanup(&mut tree, 0)?;
+        blobs.cleanup(&mut tree, &mut dirty, 0)?;
         for blobid in archived {
             assert!(blobs.get_with_blobid(blobid)?.is_none(), "{blobid}");
         }
@@ -2991,10 +3020,11 @@ mod tests {
         let txn = fixture.begin_write()?;
         let mut tree = txn.write_tree()?;
         let mut blobs = txn.write_blobs()?;
+        let mut dirty = txn.write_dirty()?;
 
         // This does nothing; it just shouldn't fail
-        blobs.cleanup(&mut tree, 0)?;
-        blobs.cleanup(&mut tree, 8 * 4096)?;
+        blobs.cleanup(&mut tree, &mut dirty, 0)?;
+        blobs.cleanup(&mut tree, &mut dirty, 8 * 4096)?;
 
         Ok(())
     }
@@ -3036,7 +3066,8 @@ mod tests {
         let txn = fixture.begin_write()?;
         let mut tree = txn.write_tree()?;
         let mut blobs = txn.write_blobs()?;
-        blobs.cleanup(&mut tree, 0)?;
+        let mut dirty = txn.write_dirty()?;
+        blobs.cleanup(&mut tree, &mut dirty, 0)?;
 
         // the protected blobs are still there, while the evictable
         // ones are all gone.
@@ -3832,8 +3863,9 @@ mod tests {
                 {
                     let mut tree = txn.write_tree()?;
                     let mut blobs = txn.write_blobs()?;
+                    let mut dirty = txn.write_dirty()?;
 
-                    blobs.delete(&mut tree, blobid)?;
+                    blobs.delete(&mut tree, &mut dirty, blobid)?;
                 }
                 txn.commit()?;
 
@@ -3902,8 +3934,9 @@ mod tests {
                 {
                     let mut tree = txn.write_tree()?;
                     let mut blobs = txn.write_blobs()?;
+                    let mut dirty = txn.write_dirty()?;
 
-                    blobs.delete(&mut tree, blobid)?;
+                    blobs.delete(&mut tree, &mut dirty, blobid)?;
                 }
                 txn.commit()?;
 
@@ -4011,6 +4044,7 @@ mod tests {
         let mut blobs = txn.write_blobs()?;
         let marks = txn.read_marks()?;
         let mut tree = txn.write_tree()?;
+        let mut dirty = txn.write_dirty()?;
 
         let mut blob_ids = Vec::new();
         for i in 0..3 {
@@ -4037,7 +4071,12 @@ mod tests {
         }
 
         // Expire blobs older than 30 minutes
-        blobs.expire(&mut tree, Duration::from_secs(1800), LruQueueId::Cached)?;
+        blobs.expire(
+            &mut tree,
+            &mut dirty,
+            Duration::from_secs(1800),
+            LruQueueId::Cached,
+        )?;
 
         assert!(blobs.get_with_blobid(blob_ids[0])?.is_none());
         assert!(blobs.get_with_blobid(blob_ids[1])?.is_some());
@@ -4048,6 +4087,173 @@ mod tests {
         assert!(
             final_disk_usage.evictable < initial_disk_usage.evictable,
             "initial: {initial_disk_usage:?}, final: {final_disk_usage:?}"
+        );
+
+        Ok(())
+    }
+
+    fn dirty_pathids(
+        dirty: &impl crate::arena::dirty::DirtyReadOperations,
+    ) -> Result<std::collections::HashSet<PathId>, StorageError> {
+        let mut start = 0;
+        let mut ret = std::collections::HashSet::new();
+        while let Some((pathid, counter)) = dirty.next_dirty(start)? {
+            ret.insert(pathid);
+            start = counter + 1;
+        }
+        Ok(ret)
+    }
+
+    #[tokio::test]
+    async fn delete_marks_dirty_only_for_non_archived_blobs() -> anyhow::Result<()> {
+        let fixture = Fixture::setup()?;
+        let txn = fixture.begin_write()?;
+        let mut tree = txn.write_tree()?;
+        let mut blobs = txn.write_blobs()?;
+        let mut dirty = txn.write_dirty()?;
+        let marks = txn.read_marks()?;
+
+        let path = Path::parse("file.txt")?;
+        let cached = blobs
+            .create(&mut tree, &marks, &path, &hash::digest("cached"), 100)?
+            .blobid;
+        let archived = fixture
+            .create_archive(&mut tree, &mut blobs, &path, "archived")?
+            .blobid;
+
+        dirty.delete_range(0, 999)?;
+
+        // Deleting a nonexistent blob does not mark dirty.
+        blobs.delete(&mut tree, &mut dirty, BlobId::from_pathid(PathId(999)))?;
+        assert!(dirty_pathids(&dirty)?.is_empty());
+
+        // Deleting an archived blob (index > 0) does not mark dirty.
+        blobs.delete(&mut tree, &mut dirty, archived)?;
+        assert!(dirty_pathids(&dirty)?.is_empty());
+
+        // Deleting a cached blob (index == 0) marks its pathid dirty.
+        blobs.delete(&mut tree, &mut dirty, cached)?;
+        assert_eq!(
+            std::collections::HashSet::from([cached.pathid()]),
+            dirty_pathids(&dirty)?
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cleanup_marks_evicted_cached_blobs_dirty_not_archived() -> anyhow::Result<()> {
+        let fixture = Fixture::setup()?;
+        let txn = fixture.begin_write()?;
+        let mut tree = txn.write_tree()?;
+        let mut blobs = txn.write_blobs()?;
+        let mut dirty = txn.write_dirty()?;
+        let marks = txn.read_marks()?;
+
+        let mut cached = vec![];
+        for i in 0..3 {
+            let path = Path::parse(format!("cached_{i}"))?;
+            cached.push(
+                blobs
+                    .create(&mut tree, &marks, &path, &test_hash(), 4096)?
+                    .blobid,
+            );
+            fixture.create_archive(&mut tree, &mut blobs, &path, &format!("archive_{i}"))?;
+        }
+
+        let du = blobs.disk_usage()?;
+        dirty.delete_range(0, 999)?;
+
+        // Evict only archived blobs: nothing should be marked dirty.
+        blobs.cleanup(&mut tree, &mut dirty, du.evictable - du.archived)?;
+        assert!(dirty_pathids(&dirty)?.is_empty());
+
+        // Evict all remaining cached blobs: all cached pathids should be marked dirty.
+        blobs.cleanup(&mut tree, &mut dirty, 0)?;
+        let expected: std::collections::HashSet<PathId> =
+            cached.iter().map(|id| id.pathid()).collect();
+        assert_eq!(expected, dirty_pathids(&dirty)?);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn empty_cache_marks_dirty_empty_trash_does_not() -> anyhow::Result<()> {
+        let fixture = Fixture::setup()?;
+        let txn = fixture.begin_write()?;
+        let mut tree = txn.write_tree()?;
+        let mut blobs = txn.write_blobs()?;
+        let mut dirty = txn.write_dirty()?;
+        let marks = txn.read_marks()?;
+
+        let path = Path::parse("file.txt")?;
+        let cached = blobs
+            .create(&mut tree, &marks, &path, &test_hash(), 4096)?
+            .blobid;
+        fixture.create_archive(&mut tree, &mut blobs, &path, "archived")?;
+
+        dirty.delete_range(0, 999)?;
+
+        blobs.empty_trash(&mut tree, &mut dirty)?;
+        assert!(dirty_pathids(&dirty)?.is_empty());
+
+        blobs.empty_cache(&mut tree, &mut dirty)?;
+        assert_eq!(
+            std::collections::HashSet::from([cached.pathid()]),
+            dirty_pathids(&dirty)?
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn expire_marks_expired_cached_blobs_dirty_not_archived() -> anyhow::Result<()> {
+        let fixture = Fixture::setup()?;
+        let txn = fixture.begin_write()?;
+        let mut tree = txn.write_tree()?;
+        let mut blobs = txn.write_blobs()?;
+        let mut dirty = txn.write_dirty()?;
+        let marks = txn.read_marks()?;
+
+        let path0 = Path::parse("expired.txt")?;
+        let path1 = Path::parse("fresh.txt")?;
+        let cached0 = blobs
+            .create(&mut tree, &marks, &path0, &hash::digest("0"), 100)?
+            .blobid;
+        let _cached1 = blobs
+            .create(&mut tree, &marks, &path1, &hash::digest("1"), 100)?
+            .blobid;
+        let archived0 = fixture
+            .create_archive(&mut tree, &mut blobs, &path0, "arch")?
+            .blobid;
+
+        for id in [cached0, archived0] {
+            let mut entry = get_blob_entry(&blobs.blob_table, id)?.unwrap();
+            entry.last_access = UnixTime::ZERO;
+            blobs.blob_table.insert(id, Holder::with_content(entry)?)?;
+        }
+
+        dirty.delete_range(0, 999)?;
+
+        blobs.expire(
+            &mut tree,
+            &mut dirty,
+            Duration::from_secs(1800),
+            LruQueueId::Archived,
+        )?;
+        assert!(blobs.get_with_blobid(archived0)?.is_none());
+        assert!(dirty_pathids(&dirty)?.is_empty());
+
+        blobs.expire(
+            &mut tree,
+            &mut dirty,
+            Duration::from_secs(1800),
+            LruQueueId::Cached,
+        )?;
+        assert!(blobs.get_with_blobid(cached0)?.is_none());
+        assert_eq!(
+            std::collections::HashSet::from([cached0.pathid()]),
+            dirty_pathids(&dirty)?
         );
 
         Ok(())
