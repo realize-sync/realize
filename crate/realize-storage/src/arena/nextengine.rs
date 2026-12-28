@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{broadcast, mpsc};
-use tokio::task::{self, JoinSet};
+use tokio::task::JoinSet;
 use tokio::time;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::{AbortOnDropHandle, JoinMap};
@@ -77,10 +77,10 @@ impl NextEngine {
         });
 
         // Initial scan
-        set.spawn_blocking({
+        set.spawn({
             let db = Arc::clone(&self.db);
             let tx = tx.clone();
-            move || scan_jobs(&db, tx, HashMap::new())
+            async move { scan_jobs(&db, tx, HashMap::new()).await }
         });
 
         // Process jobs reported on rx
@@ -353,7 +353,7 @@ impl NextEngine {
         let db = Arc::clone(&self.db);
         let tx = tx.clone();
 
-        AbortOnDropHandle::new(task::spawn_blocking(move || scan_jobs(&db, tx, active)))
+        AbortOnDropHandle::new(tokio::spawn(async move { scan_jobs(&db, tx, active).await }))
     }
 }
 
@@ -466,17 +466,14 @@ impl JobTracker {
 ///
 /// Failure to read the job list from the database is reported, as it
 /// is considered unrecoverable.
-fn scan_jobs(
+async fn scan_jobs(
     db: &Arc<ArenaDatabase>,
     tx: mpsc::Sender<JobLoopEvent>,
     mut existing: HashMap<PathId, JobId>,
 ) -> Result<(), StorageError> {
-    let all_jobs = {
-        let txn = db.begin_read()?;
-        // This code avoids calling blocking_send from within a
-        // transaction, as it could lead to deadlocks.
-        txn.read_jobs()?.all_jobs().collect::<Result<Vec<_>, _>>()?
-    };
+    let all_jobs = db
+        .read_with(|txn| txn.read_jobs()?.all_jobs().collect::<Result<Vec<_>, _>>())
+        .await?;
     for pathid in &all_jobs {
         existing.remove(pathid);
     }
@@ -484,7 +481,8 @@ fn scan_jobs(
     // These jobs have been deleted.
     for (pathid, jobid) in existing {
         if tx
-            .blocking_send(JobLoopEvent::JobCancelled(pathid, jobid))
+            .send(JobLoopEvent::JobCancelled(pathid, jobid))
+            .await
             .is_err()
         {
             // tx was closed. There's nothing to do anymore
@@ -494,7 +492,7 @@ fn scan_jobs(
 
     // These pathids need to be checked.
     for pathid in all_jobs {
-        if tx.blocking_send(JobLoopEvent::ScheduleJob(pathid)).is_err() {
+        if tx.send(JobLoopEvent::ScheduleJob(pathid)).await.is_err() {
             // tx was closed. There's nothing to do anymore
             return Ok(());
         };
@@ -548,17 +546,8 @@ async fn get_job_entry(
     db: &Arc<ArenaDatabase>,
     pathid: PathId,
 ) -> Result<Option<JobTableEntry>, StorageError> {
-    let db = Arc::clone(&db);
-
-    Ok(task::spawn_blocking({
-        move || -> Result<Option<JobTableEntry>, StorageError> {
-            let txn = db.begin_read()?;
-            let jobs = txn.read_jobs()?;
-
-            jobs.get_at_pathid(pathid)
-        }
-    })
-    .await??)
+    db.read_with(move |txn| txn.read_jobs()?.get_at_pathid(pathid))
+        .await
 }
 
 /// Remove a completed job from the database.
@@ -567,18 +556,14 @@ async fn mark_done(
     pathid: PathId,
     jobid: JobId,
 ) -> Result<(), StorageError> {
-    let db = Arc::clone(db);
-    task::spawn_blocking(move || -> Result<(), StorageError> {
-        let txn = db.begin_write()?;
+    db.write_with(move |txn| {
         txn.write_jobs()?
             .mark_done(&mut txn.write_tree()?, pathid, jobid)?;
         txn.commit()?;
 
         Ok(())
     })
-    .await??;
-
-    Ok(())
+    .await
 }
 
 /// Mark a job as failed.
@@ -594,9 +579,7 @@ async fn mark_failed(
     jobid: JobId,
     backoff: Option<UnixTime>,
 ) -> Result<bool, StorageError> {
-    let db = Arc::clone(&db);
-    let written = task::spawn_blocking(move || -> Result<bool, StorageError> {
-        let txn = db.begin_write()?;
+    db.write_with(move |txn| {
         let written = txn
             .write_jobs()?
             .mark_failed(pathid, jobid, backoff.as_ref())?;
@@ -604,9 +587,7 @@ async fn mark_failed(
 
         Ok(written)
     })
-    .await??;
-
-    Ok(written)
+    .await
 }
 
 #[cfg(test)]
@@ -619,7 +600,7 @@ mod tests {
     use realize_types::{Arena, Hash, Path, Peer};
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use tokio::task::JoinHandle;
+    use tokio::task::{self, JoinHandle};
     use tokio::time::Instant;
 
     const VERSION_1: Hash = Hash([1u8; 32]);
