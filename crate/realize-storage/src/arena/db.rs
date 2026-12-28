@@ -24,6 +24,8 @@ use std::os::unix::fs::MetadataExt;
 use std::panic::Location;
 use std::path::PathBuf;
 use std::sync::Arc;
+use tokio::sync::Semaphore;
+use tokio::task::{self, JoinError};
 use uuid::Uuid;
 
 /// Local file history.
@@ -191,6 +193,14 @@ pub(crate) struct ArenaDatabase {
     /// Directory that contains the blobs, in "blobs" and the
     /// database, unless the database is an in-memory one.
     workdir: PathBuf,
+
+    /// An async semaphore that can be used to guard access to write
+    /// transactions.
+    ///
+    /// Systematically locking this semaphore in async code before
+    /// spawning a task on a blocking thread limits the number of
+    /// threads blocked waiting to get write access to the database.
+    write_sem: Arc<Semaphore>,
 }
 
 struct Subsystems {
@@ -323,6 +333,7 @@ impl ArenaDatabase {
                 settings,
             },
             tag,
+            write_sem: Arc::new(Semaphore::new(1)),
         }))
     }
 
@@ -389,6 +400,57 @@ impl ArenaDatabase {
         &self.workdir
     }
 
+    /// Run blocking code that is given a write transaction.
+    ///
+    /// Using this helper instead of spawning blocking tasks avoids
+    /// ending up with many blocking threads waiting for a write
+    /// transaction. There is going to be at most one blocking thread
+    /// used by callers of this helper at a time waiting for a write
+    /// transaction.
+    pub async fn write_with<T, F, E>(self: &Arc<Self>, task: F) -> Result<T, E>
+    where
+        F: FnOnce(ArenaWriteTransaction) -> Result<T, E>,
+        F: Sync + Send + 'static,
+        T: Send + 'static,
+        E: From<JoinError> + From<StorageError> + Send + 'static,
+    {
+        let this = Arc::clone(&self);
+        let write_sem = Arc::clone(&self.write_sem);
+        let permit = write_sem.acquire_owned().await.unwrap();
+        Ok(task::spawn_blocking(move || {
+            let txn = this.begin_write()?;
+            txn.after_commit(move || {
+                drop(permit);
+            });
+
+            task(txn)
+        })
+        .await??)
+    }
+
+    /// Run blocking code that is given a read transaction.
+    pub async fn read_with<T, F>(self: &Arc<Self>, task: F) -> Result<T, StorageError>
+    where
+        F: FnOnce(ArenaReadTransaction) -> Result<T, StorageError>,
+        F: Sync + Send + 'static,
+        T: Send + 'static,
+    {
+        let this = Arc::clone(&self);
+        Ok(task::spawn_blocking(move || {
+            let txn = this.begin_read()?;
+            task(txn)
+        })
+        .await??)
+    }
+
+    /// Start a write transaction.
+    ///
+    /// This function waits to get a lock on the database, as there
+    /// can only be one write transaction at a time. Use it carefully
+    /// and commit or abort the transaction as soon as possible.
+    ///
+    /// When calling from async code, prefer calling `write_with`
+    /// rather than spawning work on a blocking thread.
     pub fn begin_write(&self) -> Result<ArenaWriteTransaction<'_>, StorageError> {
         Ok(ArenaWriteTransaction {
             inner: self.db.begin_write()?,
@@ -399,6 +461,10 @@ impl ArenaDatabase {
         })
     }
 
+    /// Start a read transaction.
+    ///
+    /// When calling from async code, prefer calling `read_with`
+    /// is more convenient than spawning work on a blocking thread.
     pub fn begin_read(&self) -> Result<ArenaReadTransaction<'_>, StorageError> {
         Ok(ArenaReadTransaction {
             inner: self.db.begin_read()?,
