@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
 use tokio::sync::{broadcast, mpsc};
-use tokio::{task, time};
+use tokio::time;
 use tokio_stream::wrappers::ReceiverStream;
 
 /// The result of processing a job.
@@ -103,23 +103,23 @@ impl Engine {
     }
 
     /// Report the result of processing the given job.
-    pub fn job_finished(
-        &self,
+    pub async fn job_finished(
+        self: &Arc<Self>,
         job_id: JobId,
         status: anyhow::Result<JobStatus>,
     ) -> Result<(), StorageError> {
         match status {
             Ok(JobStatus::Done) => {
                 log::info!("[{}] Job #{job_id} Done", self.db.tag());
-                self.job_done(job_id)
+                self.job_done(job_id).await
             }
             Ok(JobStatus::Abandoned(reason)) => {
                 log::info!("[{}] Job #{job_id} Abandoned ({reason})", self.db.tag());
-                self.job_done(job_id)
+                self.job_done(job_id).await
             }
             Ok(JobStatus::Cancelled) => {
                 log::debug!("[{}] Job #{job_id} Cancelled", self.db.tag());
-                self.job_failed(job_id)?;
+                self.job_failed(job_id).await?;
                 Ok(())
             }
             Ok(JobStatus::NoPeers) => {
@@ -127,9 +127,9 @@ impl Engine {
                     "[{}] Job #{job_id} Peers offline; will retry after connection",
                     self.db.tag()
                 );
-                self.job_missing_peers(job_id)
+                self.job_missing_peers(job_id).await
             }
-            Err(err) => match self.job_failed(job_id) {
+            Err(err) => match self.job_failed(job_id).await {
                 Ok(None) => {
                     log::warn!("[{}] Job #{job_id} failed; giving up: {err}", self.db.tag());
 
@@ -160,15 +160,18 @@ impl Engine {
     ///
     /// The dirty mark is cleared unless the path has been modified
     /// after the job was created.
-    fn job_done(&self, job_id: JobId) -> Result<(), StorageError> {
-        let txn = self.db.begin_write()?;
-        {
-            let mut dirty = txn.write_dirty()?;
-            dirty.mark_job_done(job_id)?;
-        }
-        txn.commit()?;
+    async fn job_done(&self, job_id: JobId) -> Result<(), StorageError> {
+        self.db
+            .write_with(move |txn| {
+                {
+                    let mut dirty = txn.write_dirty()?;
+                    dirty.mark_job_done(job_id)?;
+                }
+                txn.commit()?;
 
-        Ok(())
+                Ok(())
+            })
+            .await
     }
 
     /// Report that a job returned by a stream has failed.
@@ -182,13 +185,20 @@ impl Engine {
     ///
     /// Return the time after which the job will be retried or None if
     /// the job won't be retried.
-    fn job_failed(&self, job_id: JobId) -> Result<Option<UnixTime>, StorageError> {
-        let txn = self.db.begin_write()?;
-        let backoff_until = {
-            let mut dirty = txn.write_dirty()?;
-            dirty.mark_job_failed(job_id, &self.job_retry_strategy)?
-        };
-        txn.commit()?;
+    async fn job_failed(self: &Arc<Self>, job_id: JobId) -> Result<Option<UnixTime>, StorageError> {
+        let this = Arc::clone(self);
+        let backoff_until = self
+            .db
+            .write_with(move |txn| {
+                let backoff_until = {
+                    let mut dirty = txn.write_dirty()?;
+                    dirty.mark_job_failed(job_id, &this.job_retry_strategy)?
+                };
+                txn.commit()?;
+
+                Ok::<_, StorageError>(backoff_until)
+            })
+            .await?;
         let _ = self.failed_job_tx.send(());
 
         Ok(backoff_until)
@@ -208,15 +218,18 @@ impl Engine {
     ///
     /// The job is abandoned if the corresponding path is modified
     /// again or according to the retry strategy says so.
-    fn job_missing_peers(&self, job_id: JobId) -> Result<(), StorageError> {
-        let txn = self.db.begin_write()?;
-        {
-            let mut dirty = txn.write_dirty()?;
-            dirty.mark_job_missing_peers(job_id)?;
-        }
-        txn.commit()?;
+    async fn job_missing_peers(&self, job_id: JobId) -> Result<(), StorageError> {
+        self.db
+            .write_with(move |txn| {
+                {
+                    let mut dirty = txn.write_dirty()?;
+                    dirty.mark_job_missing_peers(job_id)?;
+                }
+                txn.commit()?;
 
-        Ok(())
+                Ok(())
+            })
+            .await
     }
 
     async fn build_jobs(
@@ -229,21 +242,12 @@ impl Engine {
         let mut retry_jobs_missing_peers = self.retry_jobs_missing_peers.subscribe();
 
         loop {
-            let (job, last_counter) = task::spawn_blocking({
-                let this = Arc::clone(self);
-                let start_counter = start_counter;
-                move || {
-                    let (job, last_counter) = this.next_job(start_counter)?;
-                    if let Some(last_counter) = last_counter
-                        && last_counter > start_counter
-                    {
-                        this.delete_range(start_counter, last_counter)?;
-                    }
-
-                    Ok::<_, StorageError>((job, last_counter))
-                }
-            })
-            .await??;
+            let (job, last_counter) = self.next_job(start_counter).await?;
+            if let Some(last_counter) = last_counter
+                && last_counter > start_counter
+            {
+                self.delete_range(start_counter, last_counter).await?;
+            }
             let tag = self.db.tag();
             if let Some(c) = last_counter {
                 start_counter = c + 1;
@@ -302,27 +306,30 @@ impl Engine {
         }
     }
 
-    fn next_job(
+    async fn next_job(
         &self,
         mut start_counter: u64,
     ) -> Result<(Option<(JobId, StorageJob)>, Option<u64>), StorageError> {
-        let txn = self.db.begin_read()?;
-        let dirty = txn.read_dirty()?;
-        let mut seen = None;
-        while let Some((pathid, counter)) = dirty.next_dirty(start_counter)? {
-            let tree = txn.read_tree()?;
-            let cache = txn.read_cache()?;
-            let blobs = txn.read_blobs()?;
-            let marks = txn.read_marks()?;
+        self.db
+            .read_with(move |txn| {
+                let dirty = txn.read_dirty()?;
+                let mut seen = None;
+                while let Some((pathid, counter)) = dirty.next_dirty(start_counter)? {
+                    let tree = txn.read_tree()?;
+                    let cache = txn.read_cache()?;
+                    let blobs = txn.read_blobs()?;
+                    let marks = txn.read_marks()?;
 
-            if let Some(job) = build_job(&tree, &cache, &blobs, &marks, pathid)? {
-                return Ok((Some((JobId(counter), job)), Some(counter)));
-            }
-            seen = Some(counter);
-            start_counter = counter + 1;
-        }
+                    if let Some(job) = build_job(&tree, &cache, &blobs, &marks, pathid)? {
+                        return Ok((Some((JobId(counter), job)), Some(counter)));
+                    }
+                    seen = Some(counter);
+                    start_counter = counter + 1;
+                }
 
-        Ok((None, seen))
+                Ok((None, seen))
+            })
+            .await
     }
 
     /// Lookup the path given a counter and build a job, if possible.
@@ -330,32 +337,31 @@ impl Engine {
         self: &Arc<Self>,
         counter: u64,
     ) -> Result<Option<(JobId, StorageJob)>, StorageError> {
-        let this = Arc::clone(self);
-        task::spawn_blocking(move || {
-            let txn = this.db.begin_read()?;
-            let dirty = txn.read_dirty()?;
-            if let Some(pathid) = dirty.get_pathid_for_counter(counter)? {
-                let tree = txn.read_tree()?;
-                let cache = txn.read_cache()?;
-                let blobs = txn.read_blobs()?;
-                let marks = txn.read_marks()?;
-                match build_job(&tree, &cache, &blobs, &marks, pathid) {
-                    Ok(None) => return Ok(None),
-                    Ok(Some(job)) => {
-                        return Ok(Some((JobId(counter), job)));
-                    }
-                    Err(err) => {
-                        log::warn!(
-                            "[{tag}] Job #{counter} failed to build job for pathid {pathid}: {err:?}",
-                            tag = this.db.tag()
-                        );
-                        return Ok(None);
+        let tag = self.db.tag();
+        self.db
+            .read_with(move |txn| {
+                let dirty = txn.read_dirty()?;
+                if let Some(pathid) = dirty.get_pathid_for_counter(counter)? {
+                    let tree = txn.read_tree()?;
+                    let cache = txn.read_cache()?;
+                    let blobs = txn.read_blobs()?;
+                    let marks = txn.read_marks()?;
+                    match build_job(&tree, &cache, &blobs, &marks, pathid) {
+                        Ok(None) => return Ok(None),
+                        Ok(Some(job)) => {
+                            return Ok(Some((JobId(counter), job)));
+                        }
+                        Err(err) => {
+                            log::warn!(
+                                "[{tag}] Job #{counter} failed to build job for pathid {pathid}: {err:?}"
+                            );
+                            return Ok(None);
+                        }
                     }
                 }
-            }
-            return Ok::<_, StorageError>(None);
-        })
-        .await?
+                Ok(None)
+            })
+            .await
     }
 
     /// Build a Job for the given path, if any.
@@ -363,76 +369,73 @@ impl Engine {
         self: &Arc<Self>,
         loc: L,
     ) -> Result<Option<(JobId, StorageJob)>, StorageError> {
-        let this = Arc::clone(self);
         let loc = loc.into().into_owned();
-        task::spawn_blocking(move || {
-            let txn = this.db.begin_read()?;
-            let tree = txn.read_tree()?;
-            let dirty = txn.read_dirty()?;
-            let cache = txn.read_cache()?;
-            let blobs = txn.read_blobs()?;
-            let marks = txn.read_marks()?;
-            if let Some(pathid) = tree.resolve(loc)? {
-                if let Some(counter) = dirty.get_counter(pathid)? {
-                    return Ok(build_job(&tree, &cache, &blobs, &marks, pathid)?
-                        .map(|job| (JobId(counter), job)));
+        self.db
+            .read_with(move |txn| {
+                let tree = txn.read_tree()?;
+                let dirty = txn.read_dirty()?;
+                let cache = txn.read_cache()?;
+                let blobs = txn.read_blobs()?;
+                let marks = txn.read_marks()?;
+                if let Some(pathid) = tree.resolve(loc)? {
+                    if let Some(counter) = dirty.get_counter(pathid)? {
+                        return Ok(build_job(&tree, &cache, &blobs, &marks, pathid)?
+                            .map(|job| (JobId(counter), job)));
+                    }
                 }
-            }
-            return Ok::<_, StorageError>(None);
-        })
-        .await?
+                Ok(None)
+            })
+            .await
     }
 
     pub(crate) async fn all_jobs(
         self: &Arc<Self>,
     ) -> Result<Vec<(JobId, StorageJob, Option<RetryJob>)>, StorageError> {
-        let this = Arc::clone(self);
-        task::spawn_blocking(move || {
-            let txn = this.db.begin_read()?;
-            let tree = txn.read_tree()?;
-            let dirty = txn.read_dirty()?;
-            let mut start_counter = 0;
-            let mut ret = vec![];
-            let mut failed = dirty
-                .get_failed_jobs()?
-                .into_iter()
-                .collect::<HashMap<JobId, RetryJob>>();
-            let cache = txn.read_cache()?;
-            let blobs = txn.read_blobs()?;
-            let marks = txn.read_marks()?;
+        self.db
+            .read_with(move |txn| {
+                let tree = txn.read_tree()?;
+                let dirty = txn.read_dirty()?;
+                let mut start_counter = 0;
+                let mut ret = vec![];
+                let mut failed = dirty
+                    .get_failed_jobs()?
+                    .into_iter()
+                    .collect::<HashMap<JobId, RetryJob>>();
+                let cache = txn.read_cache()?;
+                let blobs = txn.read_blobs()?;
+                let marks = txn.read_marks()?;
 
-            while let Some((pathid, counter)) = dirty.next_dirty(start_counter)? {
-                if let Some(job) = build_job(&tree, &cache, &blobs, &marks, pathid)? {
-                    let job_id = JobId(counter);
-                    ret.push((job_id, job, failed.remove(&job_id)));
+                while let Some((pathid, counter)) = dirty.next_dirty(start_counter)? {
+                    if let Some(job) = build_job(&tree, &cache, &blobs, &marks, pathid)? {
+                        let job_id = JobId(counter);
+                        ret.push((job_id, job, failed.remove(&job_id)));
+                    }
+                    start_counter = counter + 1;
                 }
-                start_counter = counter + 1;
-            }
 
-            Ok::<_, StorageError>(ret)
-        })
-        .await?
+                Ok(ret)
+            })
+            .await
     }
 
-    fn delete_range(&self, beg: u64, end: u64) -> Result<(), StorageError> {
-        let txn = self.db.begin_write()?;
-        {
-            let mut dirty = txn.write_dirty()?;
-            dirty.delete_range(beg, end)?;
-        }
-        txn.commit()?;
-        Ok(())
+    async fn delete_range(&self, beg: u64, end: u64) -> Result<(), StorageError> {
+        self.db
+            .write_with(move |txn| {
+                {
+                    let mut dirty = txn.write_dirty()?;
+                    dirty.delete_range(beg, end)?;
+                }
+                txn.commit()?;
+                Ok(())
+            })
+            .await
     }
 
     /// Check whether this is a failed job.
     async fn is_failed(self: &Arc<Self>, job_id: JobId) -> Result<bool, StorageError> {
-        let this = Arc::clone(self);
-        task::spawn_blocking(move || {
-            let txn = this.db.begin_read()?;
-            let dirty = txn.read_dirty()?;
-            dirty.is_job_failed(job_id)
-        })
-        .await?
+        self.db
+            .read_with(move |txn| txn.read_dirty()?.is_job_failed(job_id))
+            .await
     }
 
     /// Wait until some failed jobs are ready to be retried.
@@ -445,13 +448,10 @@ impl Engine {
     ) -> Result<Option<(UnixTime, Vec<u64>)>, StorageError> {
         let mut rx = self.failed_job_tx.subscribe();
         loop {
-            let this = Arc::clone(self);
-            let current = task::spawn_blocking(move || {
-                let txn = this.db.begin_read()?;
-                let dirty = txn.read_dirty()?;
-                dirty.get_earliest_backoff(lower_bound)
-            })
-            .await??;
+            let current = self
+                .db
+                .read_with(move |txn| txn.read_dirty()?.get_earliest_backoff(lower_bound))
+                .await?;
 
             if let Some((backoff, jobs)) = current {
                 tokio::select!(
@@ -479,13 +479,10 @@ impl Engine {
     ) -> Result<Vec<JobId>, StorageError> {
         loop {
             let _ = rx.recv().await;
-            let this = Arc::clone(self);
-            let jobs = task::spawn_blocking(move || {
-                let txn = this.db.begin_read()?;
-                let dirty = txn.read_dirty()?;
-                dirty.get_jobs_waiting_for_peers()
-            })
-            .await??;
+            let jobs = self
+                .db
+                .read_with(|txn| txn.read_dirty()?.get_jobs_waiting_for_peers())
+                .await?;
             if !jobs.is_empty() {
                 return Ok(jobs);
             }
@@ -729,7 +726,7 @@ mod tests {
 
         fn update_cache(&self, notification: Notification) -> anyhow::Result<()> {
             let test_peer = Peer::from("other");
-            self.acache.update(test_peer, notification)?;
+            crate::arena::update::apply(&self.db, test_peer, notification)?;
             Ok(())
         }
 
@@ -840,7 +837,7 @@ mod tests {
         mark::set_arena_mark(&fixture.db, Mark::Keep)?;
         fixture.add_file_to_cache(&barfile)?;
         {
-            let mut blob = fixture.acache.file_content(&barfile)?.blob().unwrap();
+            let mut blob = fixture.acache.file_content(&barfile).await?.blob().unwrap();
             blob.update(0, b"te").await?;
             blob.update_db().await?;
         }
@@ -869,7 +866,7 @@ mod tests {
         mark::set_arena_mark(&fixture.db, Mark::Keep)?;
         fixture.add_file_to_cache(&barfile)?;
         {
-            let mut blob = fixture.acache.file_content(&barfile)?.blob().unwrap();
+            let mut blob = fixture.acache.file_content(&barfile).await?.blob().unwrap();
             blob.update(0, b"test").await?;
             blob.update_db().await?;
         }
@@ -899,7 +896,7 @@ mod tests {
         mark::set_arena_mark(&fixture.db, Mark::Keep)?;
         fixture.add_file_to_cache_with_version(&barfile, hash::digest("test"))?;
         {
-            let mut blob = fixture.acache.file_content(&barfile)?.blob().unwrap();
+            let mut blob = fixture.acache.file_content(&barfile).await?.blob().unwrap();
             blob.update(0, b"test").await?;
             assert!(blob.verify().await?);
         }
@@ -976,11 +973,14 @@ mod tests {
             job,
         );
         {
-            let mut blob = fixture.acache.file_content(&foobar)?.blob().unwrap();
+            let mut blob = fixture.acache.file_content(&foobar).await?.blob().unwrap();
             blob.update(0, b"test").await?;
             assert!(blob.verify().await?);
         }
-        fixture.engine.job_finished(job_id, Ok(JobStatus::Done))?;
+        fixture
+            .engine
+            .job_finished(job_id, Ok(JobStatus::Done))
+            .await?;
 
         let (new_job_id, job) = next_with_timeout(&mut job_stream).await?.unwrap();
         assert!(new_job_id > job_id);
@@ -1003,7 +1003,7 @@ mod tests {
         let hash = hash::digest("test");
         fixture.add_file_to_cache_with_version(&foobar, hash.clone())?;
         {
-            let mut blob = fixture.acache.file_content(&foobar)?.blob().unwrap();
+            let mut blob = fixture.acache.file_content(&foobar).await?.blob().unwrap();
             blob.update(0, b"te").await?;
         }
         // blob is partially available, but unprotected, going from
@@ -1029,7 +1029,10 @@ mod tests {
                 .move_to_queue(&tree, &mut dirty, pathid, LruQueueId::Protected)?;
         }
         txn.commit()?;
-        fixture.engine.job_finished(job_id, Ok(JobStatus::Done))?;
+        fixture
+            .engine
+            .job_finished(job_id, Ok(JobStatus::Done))
+            .await?;
 
         let (job_id, job) = next_with_timeout(&mut job_stream).await?.unwrap();
         assert_eq!(
@@ -1041,7 +1044,10 @@ mod tests {
             blob.update(0, b"test").await?;
             assert!(blob.verify().await?);
         }
-        fixture.engine.job_finished(job_id, Ok(JobStatus::Done))?;
+        fixture
+            .engine
+            .job_finished(job_id, Ok(JobStatus::Done))
+            .await?;
 
         let (new_job_id, job) = next_with_timeout(&mut job_stream).await?.unwrap();
         assert!(new_job_id > job_id);
@@ -1092,7 +1098,7 @@ mod tests {
         let hash = hash::digest("test");
         fixture.add_file_to_cache_with_version(&foobar, hash.clone())?;
         {
-            let mut blob = fixture.acache.file_content(&foobar)?.blob().unwrap();
+            let mut blob = fixture.acache.file_content(&foobar).await?.blob().unwrap();
             blob.update(0, b"test").await?;
             assert!(blob.verify().await?);
         }
@@ -1151,7 +1157,10 @@ mod tests {
         fixture.add_file_to_cache(&otherfile)?;
 
         let (job_id, _) = next_with_timeout(&mut job_stream).await?.unwrap();
-        fixture.engine.job_finished(job_id, Ok(JobStatus::Done))?;
+        fixture
+            .engine
+            .job_finished(job_id, Ok(JobStatus::Done))
+            .await?;
 
         // Any future stream won't return this job (even though the
         // job isn't really done, since the file wasn't downloaded; this isn't checked).
@@ -1183,7 +1192,8 @@ mod tests {
         let (job_id, _) = next_with_timeout(&mut job_stream).await?.unwrap();
         fixture
             .engine
-            .job_finished(job_id, Ok(JobStatus::Abandoned("test")))?;
+            .job_finished(job_id, Ok(JobStatus::Abandoned("test")))
+            .await?;
 
         // This is handled the same as job_done. The only difference,
         // for now, is the logging.
@@ -1225,7 +1235,10 @@ mod tests {
         assert_eq!(2, job2_id.as_u64());
 
         // Job1 is done, but that changes nothing, because the path has been modified afterwards
-        fixture.engine.job_finished(job1_id, Ok(JobStatus::Done))?;
+        fixture
+            .engine
+            .job_finished(job1_id, Ok(JobStatus::Done))
+            .await?;
         assert_eq!(Some(2), fixture.lowest_counter()?);
 
         // Since the job wasn't really done, job2 is still returned by the next stream.
@@ -1237,7 +1250,10 @@ mod tests {
         );
 
         // Marking job2 done erases the dirty mark.
-        fixture.engine.job_finished(job2_id, Ok(JobStatus::Done))?;
+        fixture
+            .engine
+            .job_finished(job2_id, Ok(JobStatus::Done))
+            .await?;
         assert_eq!(None, fixture.lowest_counter()?);
 
         Ok(())
@@ -1260,7 +1276,8 @@ mod tests {
         );
         fixture
             .engine
-            .job_finished(job_id, Err(anyhow::anyhow!("fake")))?;
+            .job_finished(job_id, Err(anyhow::anyhow!("fake")))
+            .await?;
 
         // barfile is still there
         assert_eq!(Some(1), fixture.lowest_counter()?);
@@ -1288,7 +1305,8 @@ mod tests {
         );
         fixture
             .engine
-            .job_finished(job_id, Err(anyhow::anyhow!("fake")))?;
+            .job_finished(job_id, Err(anyhow::anyhow!("fake")))
+            .await?;
 
         // 3rd and last attempt
         let (job_id, job) = job_stream.next().await.unwrap();
@@ -1298,7 +1316,8 @@ mod tests {
         );
         fixture
             .engine
-            .job_finished(job_id, Err(anyhow::anyhow!("fake")))?;
+            .job_finished(job_id, Err(anyhow::anyhow!("fake")))
+            .await?;
 
         // barfile is gone, otherfile is left
         assert_eq!(Some(2), fixture.lowest_counter()?);
@@ -1321,7 +1340,7 @@ mod tests {
             StorageJob::External(Job::Download(barfile.clone(), test_hash())),
             job
         );
-        fixture.engine.job_missing_peers(job_id)?;
+        fixture.engine.job_missing_peers(job_id).await?;
 
         // barfile is still there
         assert_eq!(Some(1), fixture.lowest_counter()?);
@@ -1360,7 +1379,8 @@ mod tests {
         );
         fixture
             .engine
-            .job_finished(job_id, Err(anyhow::anyhow!("fake")))?;
+            .job_finished(job_id, Err(anyhow::anyhow!("fake")))
+            .await?;
 
         // New stream starts with otherfile, because barfile is delayed.
         // This is what happens after a restart as well.
@@ -1373,7 +1393,8 @@ mod tests {
         );
         fixture
             .engine
-            .job_finished(job_id, Err(anyhow::anyhow!("fake")))?;
+            .job_finished(job_id, Err(anyhow::anyhow!("fake")))
+            .await?;
 
         tokio::time::pause();
 
@@ -1386,7 +1407,8 @@ mod tests {
 
         fixture
             .engine
-            .job_finished(job_id, Err(anyhow::anyhow!("fake")))?;
+            .job_finished(job_id, Err(anyhow::anyhow!("fake")))
+            .await?;
 
         Ok(())
     }
@@ -1409,7 +1431,8 @@ mod tests {
 
         fixture
             .engine
-            .job_finished(job_id, Err(anyhow::anyhow!("fake")))?;
+            .job_finished(job_id, Err(anyhow::anyhow!("fake")))
+            .await?;
         assert_eq!(Some(1), fixture.lowest_counter()?);
 
         // Modifying the path gets rid of the failed job.
@@ -1454,7 +1477,8 @@ mod tests {
         fixture.mark_dirty(&barfile)?;
         fixture
             .engine
-            .job_finished(job_id, Err(anyhow::anyhow!("fake")))?; // This does nothing
+            .job_finished(job_id, Err(anyhow::anyhow!("fake")))
+            .await?; // This does nothing
 
         assert_eq!(Some(2), fixture.lowest_counter()?);
 
@@ -1553,7 +1577,8 @@ mod tests {
 
         fixture
             .engine
-            .job_finished(job_id, Err(anyhow::anyhow!("fake error")))?;
+            .job_finished(job_id, Err(anyhow::anyhow!("fake error")))
+            .await?;
 
         let jobs = fixture.engine.all_jobs().await?;
         assert_eq!(1, jobs.len());
@@ -1582,7 +1607,8 @@ mod tests {
 
         fixture
             .engine
-            .job_finished(job1_id, Err(anyhow::anyhow!("error")))?;
+            .job_finished(job1_id, Err(anyhow::anyhow!("error")))
+            .await?;
 
         let mut jobs = fixture.engine.all_jobs().await?;
         assert_eq!(2, jobs.len());

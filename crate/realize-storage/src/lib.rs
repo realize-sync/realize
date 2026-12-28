@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use tokio::io::{AsyncRead, AsyncSeek};
 use tokio::sync::{mpsc, watch};
-use tokio::task::{self, JoinHandle};
+use tokio::task::JoinHandle;
 use tokio_stream::{StreamExt, StreamMap};
 use utils::redb_utils;
 
@@ -301,7 +301,7 @@ impl Storage {
         status: anyhow::Result<JobStatus>,
     ) -> Result<(), StorageError> {
         let engine = self.engine(arena)?;
-        task::spawn(async move { engine.job_finished(job_id, status) }).await?
+        engine.job_finished(job_id, status).await
     }
 
     /// Check whether the given job is still relevant.
