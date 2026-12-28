@@ -1,19 +1,17 @@
-use std::borrow::Cow;
-use std::sync::Arc;
-
-use realize_types::Hash;
-
+use super::blob::{BlobInfo, BlobReadOperations};
+use super::types::BlobId;
 use crate::arena::cache::{CacheExt, CacheReadOperations};
-use crate::arena::db::ArenaDatabase;
+use crate::arena::db::{ArenaDatabase, ArenaReadTransaction, ArenaWriteTransaction};
 use crate::arena::fs::ArenaFsLoc;
 use crate::arena::mark::MarkExt;
 use crate::arena::tree::{TreeExt, TreeReadOperations};
 use crate::arena::types::FileAlternative;
 use crate::config::{BytesOrPercent, HumanDuration};
 use crate::{CacheStatus, FileRealm, Mark, StorageError, Version};
-
-use super::blob::{BlobInfo, BlobReadOperations};
-use super::types::BlobId;
+use realize_types::Hash;
+use std::borrow::Cow;
+use std::sync::Arc;
+use std::time::Duration;
 
 const XATTR_MARK: &str = "realize.mark";
 const XATTR_STATUS: &str = "realize.status";
@@ -25,14 +23,21 @@ const XATTR_TRASH_EXPIRATION: &str = "realize.trash.expiration";
 const XATTR_EXPIRATION: &str = "realize.expiration";
 const XATTR_USAGE: &str = "realize.disk_usage";
 
-pub(crate) fn list(
+pub(crate) async fn list_async(
     db: &Arc<ArenaDatabase>,
     loc: impl Into<ArenaFsLoc>,
 ) -> Result<Vec<&'static str>, StorageError> {
-    let txn = db.begin_read()?;
+    let loc = loc.into();
+    db.read_with(move |txn| list_in_txn(&txn, loc)).await
+}
+
+fn list_in_txn(
+    txn: &ArenaReadTransaction,
+    loc: ArenaFsLoc,
+) -> Result<Vec<&'static str>, StorageError> {
     let tree = txn.read_tree()?;
     let cache = txn.read_cache()?;
-    let pathid = tree.expect(loc.into().into_tree_loc(&cache)?)?;
+    let pathid = tree.expect(loc.into_tree_loc(&cache)?)?;
     if pathid == tree.root() {
         return Ok(vec![
             XATTR_QUOTA_MAX,
@@ -56,17 +61,31 @@ pub(crate) fn list(
     }
 }
 
-pub(crate) fn get(
+pub(crate) async fn get_async(
     db: &Arc<ArenaDatabase>,
     loc: impl Into<ArenaFsLoc>,
     xattr: &str,
 ) -> Result<String, StorageError> {
+    let loc = loc.into();
+    let xattr = xattr.to_string();
+    db.read_with({
+        let db = Arc::clone(db);
+        move |txn| get_in_txn(&db, &txn, loc, &xattr)
+    })
+    .await
+}
+
+fn get_in_txn(
+    db: &ArenaDatabase,
+    txn: &ArenaReadTransaction,
+    loc: ArenaFsLoc,
+    xattr: &str,
+) -> Result<String, StorageError> {
     if xattr == XATTR_MARK {
-        let txn = db.begin_read()?;
         let tree = txn.read_tree()?;
         let cache = txn.read_cache()?;
         let marks = txn.read_marks()?;
-        let loc = loc.into().into_tree_loc(&cache)?;
+        let loc = loc.into_tree_loc(&cache)?;
 
         let (mark, direct) = marks.get_full(&tree, loc)?;
         if direct {
@@ -76,11 +95,10 @@ pub(crate) fn get(
     }
 
     if xattr == XATTR_STATUS {
-        let txn = db.begin_read()?;
         let tree = txn.read_tree()?;
         let blobs = txn.read_blobs()?;
         let cache = txn.read_cache()?;
-        let loc = loc.into().into_tree_loc(&cache)?;
+        let loc = loc.into_tree_loc(&cache)?;
         return Ok(match cache.file_realm(&tree, &blobs, loc)? {
             FileRealm::Local(_) => "local".to_string(),
             FileRealm::Remote(status) => format_cache_status(&status),
@@ -88,10 +106,9 @@ pub(crate) fn get(
     }
 
     if xattr == XATTR_VERSION {
-        let txn = db.begin_read()?;
         let tree = txn.read_tree()?;
         let cache = txn.read_cache()?;
-        let m = cache.file_metadata(&tree, loc.into().into_tree_loc(&cache)?)?;
+        let m = cache.file_metadata(&tree, loc.into_tree_loc(&cache)?)?;
         return Ok(match m.version {
             Version::Modified(_) => "modified".to_string(),
             Version::Indexed(hash) => hash.to_string(),
@@ -99,11 +116,10 @@ pub(crate) fn get(
     }
 
     if xattr == XATTR_VERSIONS {
-        let txn = db.begin_read()?;
         let tree = txn.read_tree()?;
         let cache = txn.read_cache()?;
         let blobs = txn.read_blobs()?;
-        let loc = loc.into().into_tree_loc(&cache)?;
+        let loc = loc.into_tree_loc(&cache)?;
 
         let alternatives = cache.list_alternatives(&tree, loc.borrow())?;
         let archives = blobs.archives(&tree, loc).collect::<Result<Vec<_>, _>>()?;
@@ -111,10 +127,9 @@ pub(crate) fn get(
     }
 
     if xattr == XATTR_QUOTA_MAX || xattr == XATTR_QUOTA_LEAVE {
-        let txn = db.begin_read()?;
         let tree = txn.read_tree()?;
         let cache = txn.read_cache()?;
-        let pathid = tree.expect(loc.into().into_tree_loc(&cache)?)?;
+        let pathid = tree.expect(loc.into_tree_loc(&cache)?)?;
         if pathid != tree.root() {
             return Err(StorageError::NoSuchAttribute);
         }
@@ -131,10 +146,9 @@ pub(crate) fn get(
     }
 
     if xattr == XATTR_TRASH_EXPIRATION || xattr == XATTR_EXPIRATION {
-        let txn = db.begin_read()?;
         let tree = txn.read_tree()?;
         let cache = txn.read_cache()?;
-        let pathid = tree.expect(loc.into().into_tree_loc(&cache)?)?;
+        let pathid = tree.expect(loc.into_tree_loc(&cache)?)?;
         if pathid != tree.root() {
             return Err(StorageError::NoSuchAttribute);
         }
@@ -151,10 +165,9 @@ pub(crate) fn get(
     };
 
     if xattr == XATTR_USAGE {
-        let txn = db.begin_read()?;
         let tree = txn.read_tree()?;
         let cache = txn.read_cache()?;
-        let pathid = tree.expect(loc.into().into_tree_loc(&cache)?)?;
+        let pathid = tree.expect(loc.into_tree_loc(&cache)?)?;
         if pathid != tree.root() {
             return Err(StorageError::NoSuchAttribute);
         }
@@ -169,168 +182,234 @@ pub(crate) fn get(
     Err(StorageError::NoSuchAttribute)
 }
 
-pub(crate) fn set(
+enum ParsedXattr {
+    Mark(Option<Mark>),
+    Version(String),
+    QuotaMax(Option<BytesOrPercent>),
+    QuotaLeave(Option<BytesOrPercent>),
+    TrashExpiration(Option<Duration>),
+    Expiration(Option<Duration>),
+}
+
+impl ParsedXattr {
+    fn parse(xattr: &str, value: Cow<'_, str>) -> Result<Self, StorageError> {
+        match xattr {
+            XATTR_MARK => {
+                let mark = if value.is_empty() {
+                    None
+                } else {
+                    Some(Mark::parse(value.as_ref()).ok_or(StorageError::InvalidAttributeValue)?)
+                };
+                Ok(ParsedXattr::Mark(mark))
+            }
+            XATTR_VERSION => Ok(ParsedXattr::Version(value.into_owned())),
+            XATTR_QUOTA_MAX | XATTR_QUOTA_LEAVE => {
+                let parsed = if value.is_empty() {
+                    None
+                } else {
+                    Some(
+                        BytesOrPercent::parse(value.as_ref())
+                            .map_err(|_| StorageError::InvalidAttributeValue)?,
+                    )
+                };
+                if xattr == XATTR_QUOTA_MAX {
+                    Ok(ParsedXattr::QuotaMax(parsed))
+                } else {
+                    Ok(ParsedXattr::QuotaLeave(parsed))
+                }
+            }
+            XATTR_TRASH_EXPIRATION | XATTR_EXPIRATION => {
+                let parsed = if value.is_empty() {
+                    None
+                } else {
+                    Some(
+                        HumanDuration::parse(value.as_ref())
+                            .map_err(|_| StorageError::InvalidAttributeValue)?
+                            .into_duration(),
+                    )
+                };
+                if xattr == XATTR_TRASH_EXPIRATION {
+                    Ok(ParsedXattr::TrashExpiration(parsed))
+                } else {
+                    Ok(ParsedXattr::Expiration(parsed))
+                }
+            }
+            _ => Err(StorageError::NoSuchAttribute),
+        }
+    }
+}
+
+pub(crate) async fn set_async(
     db: &Arc<ArenaDatabase>,
     loc: impl Into<ArenaFsLoc>,
     xattr: &str,
     value: Cow<'_, str>,
 ) -> Result<(), StorageError> {
-    if xattr == XATTR_MARK {
-        let mark = if value.is_empty() {
-            None
-        } else {
-            Some(Mark::parse(value.as_ref()).ok_or(StorageError::InvalidAttributeValue)?)
-        };
+    let parsed = ParsedXattr::parse(xattr, value)?;
+    let loc = loc.into();
+    db.write_with({
+        let db = Arc::clone(db);
+        move |txn| set_in_txn(&db, txn, loc, parsed)
+    })
+    .await
+}
 
-        let txn = db.begin_write()?;
-        {
-            let mut marks = txn.write_marks()?;
-            let mut tree = txn.write_tree()?;
-            let mut dirty = txn.write_dirty()?;
-            let cache = txn.read_cache()?;
-            let loc = loc.into().into_tree_loc(&cache)?;
-            match mark {
-                None => marks.clear(&mut tree, &mut dirty, loc)?,
-                Some(mark) => marks.set(&mut tree, &mut dirty, loc, mark)?,
-            }
-        }
-        txn.commit()?;
-        return Ok(());
-    }
-
-    if xattr == XATTR_VERSION {
-        let txn = db.begin_write()?;
-        {
-            let mut tree = txn.write_tree()?;
-            let mut blobs = txn.write_blobs()?;
-            let mut history = txn.write_history()?;
-            let mut dirty = txn.write_dirty()?;
-            let mut cache = txn.write_cache()?;
-            let loc = loc.into().into_tree_loc(&cache)?;
-
-            let value = value.as_ref().trim();
-            if let Some(rest) = value.strip_prefix("remote:")
-                && let Some((peer, hash)) = cache
-                    .list_alternatives(&tree, loc.borrow())?
-                    .into_iter()
-                    .filter_map(|alt| {
-                        if let FileAlternative::Remote(peer, hash, _, _) = alt
-                            && (peer.as_str() == rest
-                                || rest.starts_with(&format!("{peer} {hash}")))
-                        {
-                            Some((peer, hash))
-                        } else {
-                            None
-                        }
-                    })
-                    .next()
+fn set_in_txn(
+    db: &ArenaDatabase,
+    txn: ArenaWriteTransaction,
+    loc: ArenaFsLoc,
+    parsed: ParsedXattr,
+) -> Result<(), StorageError> {
+    match parsed {
+        ParsedXattr::Mark(mark) => {
             {
-                log::debug!("[{}]@{peer} select version {}", db.tag(), hash);
-
-                cache.select_peer_version(
-                    &mut tree,
-                    &mut blobs,
-                    &mut history,
-                    &mut dirty,
-                    loc,
-                    peer,
-                )?;
-            } else if let Some(remote_index) = value
-                .strip_prefix("archive:")
-                .and_then(|s| s.split(' ').next())
-                && let Ok(index) = remote_index.parse::<u8>()
-            {
-                let pathid = tree.expect(loc)?;
-                let blobid = BlobId::new(pathid, index);
-                log::debug!(
-                    "[{}]@local recover {pathid} from archive {blobid}",
-                    db.tag()
-                );
-                cache.recover_archived(&mut tree, &mut blobs, &mut dirty, blobid)?;
-            } else if let Some(hash) = Hash::from_base64(value.as_ref()) {
-                log::debug!("[{}] select peer or archived version {hash}", db.tag());
-                cache.select_alternative(
-                    &mut tree,
-                    &mut blobs,
-                    &mut history,
-                    &mut dirty,
-                    loc,
-                    &hash,
-                )?;
-            } else {
-                return Err(StorageError::InvalidAttributeValue);
+                let mut marks = txn.write_marks()?;
+                let mut tree = txn.write_tree()?;
+                let mut dirty = txn.write_dirty()?;
+                let cache = txn.read_cache()?;
+                let loc = loc.into_tree_loc(&cache)?;
+                match mark {
+                    None => marks.clear(&mut tree, &mut dirty, loc)?,
+                    Some(mark) => marks.set(&mut tree, &mut dirty, loc, mark)?,
+                }
             }
+            txn.commit()?;
+            Ok(())
         }
-        txn.commit()?;
-        return Ok(());
-    }
+        ParsedXattr::Version(value) => {
+            {
+                let mut tree = txn.write_tree()?;
+                let mut blobs = txn.write_blobs()?;
+                let mut history = txn.write_history()?;
+                let mut dirty = txn.write_dirty()?;
+                let mut cache = txn.write_cache()?;
+                let loc = loc.into_tree_loc(&cache)?;
 
-    if xattr == XATTR_QUOTA_MAX || xattr == XATTR_QUOTA_LEAVE {
-        let value = if value.is_empty() {
-            None
-        } else {
-            Some(
-                BytesOrPercent::parse(value.as_ref())
-                    .map_err(|_| StorageError::InvalidAttributeValue)?,
-            )
-        };
+                let value = value.trim();
+                if let Some(rest) = value.strip_prefix("remote:")
+                    && let Some((peer, hash)) = cache
+                        .list_alternatives(&tree, loc.borrow())?
+                        .into_iter()
+                        .filter_map(|alt| {
+                            if let FileAlternative::Remote(peer, hash, _, _) = alt
+                                && (peer.as_str() == rest
+                                    || rest.starts_with(&format!("{peer} {hash}")))
+                            {
+                                Some((peer, hash))
+                            } else {
+                                None
+                            }
+                        })
+                        .next()
+                {
+                    log::debug!("[{}]@{peer} select version {}", db.tag(), hash);
 
-        let txn = db.begin_write()?;
-        {
-            let tree = txn.read_tree()?;
-            let cache = txn.read_cache()?;
-            let pathid = tree.expect(loc.into().into_tree_loc(&cache)?)?;
-            if pathid != tree.root() {
-                return Err(StorageError::NoSuchAttribute);
+                    cache.select_peer_version(
+                        &mut tree,
+                        &mut blobs,
+                        &mut history,
+                        &mut dirty,
+                        loc,
+                        peer,
+                    )?;
+                } else if let Some(remote_index) = value
+                    .strip_prefix("archive:")
+                    .and_then(|s| s.split(' ').next())
+                    && let Ok(index) = remote_index.parse::<u8>()
+                {
+                    let pathid = tree.expect(loc)?;
+                    let blobid = BlobId::new(pathid, index);
+                    log::debug!(
+                        "[{}]@local recover {pathid} from archive {blobid}",
+                        db.tag()
+                    );
+                    cache.recover_archived(&mut tree, &mut blobs, &mut dirty, blobid)?;
+                } else if let Some(hash) = Hash::from_base64(value) {
+                    log::debug!("[{}] select peer or archived version {hash}", db.tag());
+                    cache.select_alternative(
+                        &mut tree,
+                        &mut blobs,
+                        &mut history,
+                        &mut dirty,
+                        loc,
+                        &hash,
+                    )?;
+                } else {
+                    return Err(StorageError::InvalidAttributeValue);
+                }
             }
+            txn.commit()?;
+            Ok(())
+        }
+        ParsedXattr::QuotaMax(value) => {
+            {
+                let tree = txn.read_tree()?;
+                let cache = txn.read_cache()?;
+                let pathid = tree.expect(loc.into_tree_loc(&cache)?)?;
+                if pathid != tree.root() {
+                    return Err(StorageError::NoSuchAttribute);
+                }
 
-            let mut settings = txn.write_settings()?;
-            let mut disk_usage = settings.load()?.disk_usage;
-            if xattr == XATTR_QUOTA_MAX {
+                let mut settings = txn.write_settings()?;
+                let mut disk_usage = settings.load()?.disk_usage;
                 disk_usage.max = value;
-            } else {
+                settings.configure_disk_usage(&disk_usage)?;
+            }
+            txn.commit()?;
+            Ok(())
+        }
+        ParsedXattr::QuotaLeave(value) => {
+            {
+                let tree = txn.read_tree()?;
+                let cache = txn.read_cache()?;
+                let pathid = tree.expect(loc.into_tree_loc(&cache)?)?;
+                if pathid != tree.root() {
+                    return Err(StorageError::NoSuchAttribute);
+                }
+
+                let mut settings = txn.write_settings()?;
+                let mut disk_usage = settings.load()?.disk_usage;
                 disk_usage.leave = value;
+                settings.configure_disk_usage(&disk_usage)?;
             }
-            settings.configure_disk_usage(&disk_usage)?;
+            txn.commit()?;
+            Ok(())
         }
-        txn.commit()?;
-        return Ok(());
-    }
+        ParsedXattr::TrashExpiration(parsed_value) => {
+            {
+                let tree = txn.read_tree()?;
+                let cache = txn.read_cache()?;
+                let pathid = tree.expect(loc.into_tree_loc(&cache)?)?;
+                if pathid != tree.root() {
+                    return Err(StorageError::NoSuchAttribute);
+                }
 
-    if xattr == XATTR_TRASH_EXPIRATION || xattr == XATTR_EXPIRATION {
-        let parsed_value = if value.is_empty() {
-            None
-        } else {
-            Some(
-                HumanDuration::parse(value.as_ref())
-                    .map_err(|_| StorageError::InvalidAttributeValue)?
-                    .into_duration(),
-            )
-        };
-
-        let txn = db.begin_write()?;
-        {
-            let tree = txn.read_tree()?;
-            let cache = txn.read_cache()?;
-            let pathid = tree.expect(loc.into().into_tree_loc(&cache)?)?;
-            if pathid != tree.root() {
-                return Err(StorageError::NoSuchAttribute);
-            }
-
-            let mut settings = txn.write_settings()?;
-            let mut disk_usage = settings.load()?.disk_usage;
-            if xattr == XATTR_TRASH_EXPIRATION {
+                let mut settings = txn.write_settings()?;
+                let mut disk_usage = settings.load()?.disk_usage;
                 disk_usage.trash_expiration = parsed_value;
-            } else {
-                disk_usage.expiration = parsed_value;
+                settings.configure_disk_usage(&disk_usage)?;
             }
-            settings.configure_disk_usage(&disk_usage)?;
+            txn.commit()?;
+            Ok(())
         }
-        txn.commit()?;
-        return Ok(());
-    }
+        ParsedXattr::Expiration(parsed_value) => {
+            {
+                let tree = txn.read_tree()?;
+                let cache = txn.read_cache()?;
+                let pathid = tree.expect(loc.into_tree_loc(&cache)?)?;
+                if pathid != tree.root() {
+                    return Err(StorageError::NoSuchAttribute);
+                }
 
-    Err(StorageError::NoSuchAttribute)
+                let mut settings = txn.write_settings()?;
+                let mut disk_usage = settings.load()?.disk_usage;
+                disk_usage.expiration = parsed_value;
+                settings.configure_disk_usage(&disk_usage)?;
+            }
+            txn.commit()?;
+            Ok(())
+        }
+    }
 }
 
 /// Format a list of FileAlternatives as a single string with
@@ -503,6 +582,33 @@ mod tests {
         }
     }
 
+    // TODO: make tests async and get rid of the _in_txn functions.
+
+    pub(crate) fn list(
+        db: &Arc<ArenaDatabase>,
+        loc: impl Into<ArenaFsLoc>,
+    ) -> Result<Vec<&'static str>, StorageError> {
+        list_in_txn(&db.begin_read()?, loc.into())
+    }
+
+    pub(crate) fn get(
+        db: &Arc<ArenaDatabase>,
+        loc: impl Into<ArenaFsLoc>,
+        xattr: &str,
+    ) -> Result<String, StorageError> {
+        get_in_txn(db, &db.begin_read()?, loc.into(), xattr)
+    }
+
+    pub(crate) fn set(
+        db: &Arc<ArenaDatabase>,
+        loc: impl Into<ArenaFsLoc>,
+        xattr: &str,
+        value: Cow<'_, str>,
+    ) -> Result<(), StorageError> {
+        let parsed = ParsedXattr::parse(xattr, value)?;
+        set_in_txn(db, db.begin_write()?, loc.into(), parsed)
+    }
+
     #[test]
     fn list_remote_file_xattr() -> anyhow::Result<()> {
         let fixture = Fixture::setup()?;
@@ -516,7 +622,7 @@ mod tests {
                 "realize.version",
                 "realize.versions"
             ],
-            super::list(&fixture.db, &path)?
+            list(&fixture.db, &path)?
         );
 
         Ok(())
@@ -535,7 +641,7 @@ mod tests {
                 "realize.version",
                 "realize.versions"
             ],
-            super::list(&fixture.db, &path)?
+            list(&fixture.db, &path)?
         );
 
         Ok(())
@@ -547,7 +653,7 @@ mod tests {
         let path = Path::parse("dir")?;
         fixture.mkdir(&path)?;
 
-        assert_eq!(vec!["realize.mark"], super::list(&fixture.db, &path)?);
+        assert_eq!(vec!["realize.mark"], list(&fixture.db, &path)?);
 
         Ok(())
     }
@@ -564,7 +670,7 @@ mod tests {
                 "realize.quota.max",
                 "realize.trash.expiration",
             ],
-            super::list(&fixture.db, Path::root())?
+            list(&fixture.db, Path::root())?
         );
 
         Ok(())
@@ -577,11 +683,11 @@ mod tests {
         fixture.add_to_cache(&file, Peer::from("peer"), "test")?;
 
         assert!(matches!(
-            super::get(&fixture.db, &file, "realize.doesnotexist"),
+            get(&fixture.db, &file, "realize.doesnotexist"),
             Err(StorageError::NoSuchAttribute)
         ));
         assert!(matches!(
-            super::set(&fixture.db, &file, "realize.doesnotexist", "value".into()),
+            set(&fixture.db, &file, "realize.doesnotexist", "value".into()),
             Err(StorageError::NoSuchAttribute)
         ));
 
@@ -597,60 +703,54 @@ mod tests {
 
         assert_eq!(
             "default (derived)",
-            super::get(&fixture.db, Path::root(), "realize.mark")?.as_str(),
+            get(&fixture.db, Path::root(), "realize.mark")?.as_str(),
         );
         assert_eq!(
             "default (derived)",
-            super::get(&fixture.db, &dir, "realize.mark")?.as_str(),
+            get(&fixture.db, &dir, "realize.mark")?.as_str(),
         );
         assert_eq!(
             "default (derived)",
-            super::get(&fixture.db, &file, "realize.mark")?.as_str(),
+            get(&fixture.db, &file, "realize.mark")?.as_str(),
         );
 
-        super::set(&fixture.db, &dir, "realize.mark", "own".into())?;
+        set(&fixture.db, &dir, "realize.mark", "own".into())?;
 
         assert_eq!(
             "default (derived)",
-            super::get(&fixture.db, Path::root(), "realize.mark")?.as_str(),
+            get(&fixture.db, Path::root(), "realize.mark")?.as_str(),
         );
-        assert_eq!(
-            "own",
-            super::get(&fixture.db, &dir, "realize.mark")?.as_str(),
-        );
+        assert_eq!("own", get(&fixture.db, &dir, "realize.mark")?.as_str(),);
         assert_eq!(
             "own (derived)",
-            super::get(&fixture.db, &file, "realize.mark")?.as_str(),
+            get(&fixture.db, &file, "realize.mark")?.as_str(),
         );
 
-        super::set(&fixture.db, Path::root(), "realize.mark", "keep".into())?;
+        set(&fixture.db, Path::root(), "realize.mark", "keep".into())?;
 
         assert_eq!(
             "keep",
-            super::get(&fixture.db, Path::root(), "realize.mark")?.as_str(),
+            get(&fixture.db, Path::root(), "realize.mark")?.as_str(),
         );
-        assert_eq!(
-            "own",
-            super::get(&fixture.db, &dir, "realize.mark")?.as_str(),
-        );
+        assert_eq!("own", get(&fixture.db, &dir, "realize.mark")?.as_str(),);
         assert_eq!(
             "own (derived)",
-            super::get(&fixture.db, &file, "realize.mark")?.as_str(),
+            get(&fixture.db, &file, "realize.mark")?.as_str(),
         );
 
-        super::set(&fixture.db, &dir, "realize.mark", "".into())?;
+        set(&fixture.db, &dir, "realize.mark", "".into())?;
 
         assert_eq!(
             "keep",
-            super::get(&fixture.db, Path::root(), "realize.mark")?.as_str(),
+            get(&fixture.db, Path::root(), "realize.mark")?.as_str(),
         );
         assert_eq!(
             "keep (derived)",
-            super::get(&fixture.db, &dir, "realize.mark")?.as_str(),
+            get(&fixture.db, &dir, "realize.mark")?.as_str(),
         );
         assert_eq!(
             "keep (derived)",
-            super::get(&fixture.db, &file, "realize.mark")?.as_str(),
+            get(&fixture.db, &file, "realize.mark")?.as_str(),
         );
 
         Ok(())
@@ -667,7 +767,7 @@ mod tests {
 
         assert_eq!(
             hash::digest("local").to_string(),
-            super::get(&fixture.db, &file, "realize.version")?
+            get(&fixture.db, &file, "realize.version")?
         );
 
         assert_eq!(
@@ -676,10 +776,10 @@ remote:peer1 0BwGywlga8Syzt9CZqOiDh5ja0Z8t3qdvtWVCU4C6kY 3 2009-02-13T23:31:30.0
 remote:peer2 elKyUaNCihtklnhRFXBH0ikZzGEMaxOOmKJSgLFTSyE 3 2009-02-13T23:31:30.000
 remote:peer3 SEvM9qZv1GZ4MupKxpAmzX5v8x5LdB0KG9x0CvykQWw 5 2009-02-13T23:31:30.000
 ",
-            super::get(&fixture.db, &file, "realize.versions")?
+            get(&fixture.db, &file, "realize.versions")?
         );
 
-        super::set(
+        set(
             &fixture.db,
             &file,
             "realize.version",
@@ -689,7 +789,7 @@ remote:peer3 SEvM9qZv1GZ4MupKxpAmzX5v8x5LdB0KG9x0CvykQWw 5 2009-02-13T23:31:30.0
         // peer1's version is now the active version. The local version is archived.
         assert_eq!(
             hash::digest("two").to_string(),
-            super::get(&fixture.db, &file, "realize.version")?
+            get(&fixture.db, &file, "realize.version")?
         );
 
         assert_eq!(
@@ -700,7 +800,7 @@ remote:peer3 SEvM9qZv1GZ4MupKxpAmzX5v8x5LdB0KG9x0CvykQWw 5 2009-02-13T23:31:30.0
 archive:1 phJYEP8TihveNo6aOJCxLxq34AAOhSYayisOMnod+Kc 5 {} 100%",
                 fixture.archive_ts(&file, 1)?
             ),
-            super::get(&fixture.db, &file, "realize.versions")?
+            get(&fixture.db, &file, "realize.versions")?
         );
 
         Ok(())
@@ -717,15 +817,15 @@ archive:1 phJYEP8TihveNo6aOJCxLxq34AAOhSYayisOMnod+Kc 5 {} 100%",
 
         assert_eq!(
             hash::digest("local").to_string(),
-            super::get(&fixture.db, &file, "realize.version")?
+            get(&fixture.db, &file, "realize.version")?
         );
 
-        super::set(&fixture.db, &file, "realize.version", "remote:peer2".into())?;
+        set(&fixture.db, &file, "realize.version", "remote:peer2".into())?;
 
         // peer1's version is now the active version. The local version is archived.
         assert_eq!(
             hash::digest("two").to_string(),
-            super::get(&fixture.db, &file, "realize.version")?
+            get(&fixture.db, &file, "realize.version")?
         );
 
         Ok(())
@@ -742,19 +842,19 @@ archive:1 phJYEP8TihveNo6aOJCxLxq34AAOhSYayisOMnod+Kc 5 {} 100%",
 
         // This makes sure that it is possible to feed the whole line
         // as value to realize.version
-        let versions = super::get(&fixture.db, &file, "realize.versions")?;
+        let versions = get(&fixture.db, &file, "realize.versions")?;
         let value = versions
             .split('\n')
             .filter(|line| line.starts_with("remote:peer2"))
             .next()
             .unwrap();
 
-        super::set(&fixture.db, &file, "realize.version", value.into())?;
+        set(&fixture.db, &file, "realize.version", value.into())?;
 
         // peer1's version is now the active version. The local version is archived.
         assert_eq!(
             hash::digest("two").to_string(),
-            super::get(&fixture.db, &file, "realize.version")?
+            get(&fixture.db, &file, "realize.version")?
         );
 
         Ok(())
@@ -768,16 +868,16 @@ archive:1 phJYEP8TihveNo6aOJCxLxq34AAOhSYayisOMnod+Kc 5 {} 100%",
         let root = Path::root();
 
         for path in [&dir, &root] {
-            let ret = super::get(&fixture.db, path, "realize.version");
+            let ret = get(&fixture.db, path, "realize.version");
             assert!(
                 matches!(ret, Err(StorageError::IsADirectory)),
                 "{ret:?} on {path:?}"
             );
 
-            let ret = super::get(&fixture.db, path, "realize.versions");
+            let ret = get(&fixture.db, path, "realize.versions");
             assert_eq!("", ret.unwrap(), "on {path:?}");
 
-            let ret = super::set(
+            let ret = set(
                 &fixture.db,
                 path,
                 "realize.version",
@@ -814,10 +914,10 @@ archive:1 phJYEP8TihveNo6aOJCxLxq34AAOhSYayisOMnod+Kc 5 {} 100%",
 archive:1 phJYEP8TihveNo6aOJCxLxq34AAOhSYayisOMnod+Kc 5 {} 100%",
                 fixture.archive_ts(&file, 1)?
             ),
-            super::get(&fixture.db, &file, "realize.versions")?
+            get(&fixture.db, &file, "realize.versions")?
         );
 
-        super::set(
+        set(
             &fixture.db,
             &file,
             "realize.version",
@@ -830,10 +930,7 @@ archive:1 phJYEP8TihveNo6aOJCxLxq34AAOhSYayisOMnod+Kc 5 {} 100%",
             std::fs::read_to_string(file.within(fixture.datadir.path())).unwrap()
         );
 
-        assert_eq!(
-            "modified",
-            super::get(&fixture.db, &file, "realize.version")?
-        );
+        assert_eq!("modified", get(&fixture.db, &file, "realize.version")?);
 
         Ok(())
     }
@@ -869,20 +966,17 @@ archive:1 phJYEP8TihveNo6aOJCxLxq34AAOhSYayisOMnod+Kc 5 {} 100%",
 archive:1 modified:phJYEP8TihveNo6aOJCxLxq34AAOhSYayisOMnod+Kc 8 {} 100%",
                 fixture.archive_ts(&file, 1)?
             ),
-            super::get(&fixture.db, &file, "realize.versions")?
+            get(&fixture.db, &file, "realize.versions")?
         );
 
-        super::set(&fixture.db, &file, "realize.version", "archive:1".into()).unwrap();
+        set(&fixture.db, &file, "realize.version", "archive:1".into()).unwrap();
 
         assert_eq!(
             "modified",
             std::fs::read_to_string(file.within(fixture.datadir.path())).unwrap()
         );
 
-        assert_eq!(
-            "modified",
-            super::get(&fixture.db, &file, "realize.version")?
-        );
+        assert_eq!("modified", get(&fixture.db, &file, "realize.version")?);
 
         Ok(())
     }
@@ -914,23 +1008,20 @@ archive:1 modified:phJYEP8TihveNo6aOJCxLxq34AAOhSYayisOMnod+Kc 8 {} 100%",
 
         // This makes sure that it is possible to feed the full line
         // from realize.versions to realize.version
-        let versions = super::get(&fixture.db, &file, "realize.versions")?;
+        let versions = get(&fixture.db, &file, "realize.versions")?;
         let value = versions
             .split('\n')
             .filter(|line| line.starts_with("archive:1"))
             .next()
             .unwrap();
-        super::set(&fixture.db, &file, "realize.version", value.into()).unwrap();
+        set(&fixture.db, &file, "realize.version", value.into()).unwrap();
 
         assert_eq!(
             "modified",
             std::fs::read_to_string(file.within(fixture.datadir.path())).unwrap()
         );
 
-        assert_eq!(
-            "modified",
-            super::get(&fixture.db, &file, "realize.version")?
-        );
+        assert_eq!("modified", get(&fixture.db, &file, "realize.version")?);
 
         Ok(())
     }
@@ -941,7 +1032,7 @@ archive:1 modified:phJYEP8TihveNo6aOJCxLxq34AAOhSYayisOMnod+Kc 8 {} 100%",
         let path = Path::parse("remote")?;
         fixture.add_to_cache(&path, Peer::from("peer"), "test")?;
 
-        assert_eq!("0%", super::get(&fixture.db, &path, "realize.status")?);
+        assert_eq!("0%", get(&fixture.db, &path, "realize.status")?);
 
         let txn = fixture.db.begin_write()?;
         {
@@ -958,7 +1049,7 @@ archive:1 modified:phJYEP8TihveNo6aOJCxLxq34AAOhSYayisOMnod+Kc 8 {} 100%",
         blob.update(0, b"te").await.unwrap();
         blob.update_db().await.unwrap();
 
-        assert_eq!("50%", super::get(&fixture.db, &path, "realize.status")?);
+        assert_eq!("50%", get(&fixture.db, &path, "realize.status")?);
 
         Ok(())
     }
@@ -969,7 +1060,7 @@ archive:1 modified:phJYEP8TihveNo6aOJCxLxq34AAOhSYayisOMnod+Kc 8 {} 100%",
         let path = Path::parse("local")?;
         fixture.add_to_index(&path, "test")?;
 
-        assert_eq!("local", super::get(&fixture.db, &path, "realize.status")?);
+        assert_eq!("local", get(&fixture.db, &path, "realize.status")?);
 
         Ok(())
     }
@@ -982,7 +1073,7 @@ archive:1 modified:phJYEP8TihveNo6aOJCxLxq34AAOhSYayisOMnod+Kc 8 {} 100%",
         let root = Path::root();
 
         for path in [&dir, &root] {
-            let ret = super::get(&fixture.db, path, "realize.status");
+            let ret = get(&fixture.db, path, "realize.status");
             assert!(
                 matches!(ret, Err(StorageError::IsADirectory)),
                 "{ret:?} on {path:?}"
@@ -995,22 +1086,16 @@ archive:1 modified:phJYEP8TihveNo6aOJCxLxq34AAOhSYayisOMnod+Kc 8 {} 100%",
     #[test]
     fn get_and_set_quota() -> anyhow::Result<()> {
         let fixture = Fixture::setup()?;
-        assert_eq!(
-            "",
-            super::get(&fixture.db, Path::root(), "realize.quota.max")?
-        );
-        assert_eq!(
-            "",
-            super::get(&fixture.db, Path::root(), "realize.quota.leave")?
-        );
+        assert_eq!("", get(&fixture.db, Path::root(), "realize.quota.max")?);
+        assert_eq!("", get(&fixture.db, Path::root(), "realize.quota.leave")?);
 
-        super::set(
+        set(
             &fixture.db,
             Path::root(),
             "realize.quota.leave",
             "15%".into(),
         )?;
-        super::set(&fixture.db, Path::root(), "realize.quota.max", "20M".into())?;
+        set(&fixture.db, Path::root(), "realize.quota.max", "20M".into())?;
         assert_eq!(
             DiskUsageConfig {
                 max: Some(BytesOrPercent::Bytes(20 * 1024 * 1024)),
@@ -1020,8 +1105,8 @@ archive:1 modified:phJYEP8TihveNo6aOJCxLxq34AAOhSYayisOMnod+Kc 8 {} 100%",
             fixture.db.settings().borrow().disk_usage
         );
 
-        super::set(&fixture.db, Path::root(), "realize.quota.max", "".into())?;
-        super::set(&fixture.db, Path::root(), "realize.quota.leave", "".into())?;
+        set(&fixture.db, Path::root(), "realize.quota.max", "".into())?;
+        set(&fixture.db, Path::root(), "realize.quota.leave", "".into())?;
         assert_eq!(
             DiskUsageConfig::default(),
             fixture.db.settings().borrow().disk_usage
@@ -1035,10 +1120,10 @@ archive:1 modified:phJYEP8TihveNo6aOJCxLxq34AAOhSYayisOMnod+Kc 8 {} 100%",
         let fixture = Fixture::setup()?;
         assert_eq!(
             "",
-            super::get(&fixture.db, Path::root(), "realize.trash.expiration")?
+            get(&fixture.db, Path::root(), "realize.trash.expiration")?
         );
 
-        super::set(
+        set(
             &fixture.db,
             Path::root(),
             "realize.trash.expiration",
@@ -1053,10 +1138,10 @@ archive:1 modified:phJYEP8TihveNo6aOJCxLxq34AAOhSYayisOMnod+Kc 8 {} 100%",
         );
         assert_eq!(
             "900.000000",
-            super::get(&fixture.db, Path::root(), "realize.trash.expiration")?
+            get(&fixture.db, Path::root(), "realize.trash.expiration")?
         );
 
-        super::set(
+        set(
             &fixture.db,
             Path::root(),
             "realize.trash.expiration",
@@ -1070,7 +1155,7 @@ archive:1 modified:phJYEP8TihveNo6aOJCxLxq34AAOhSYayisOMnod+Kc 8 {} 100%",
             fixture.db.settings().borrow().disk_usage
         );
 
-        super::set(
+        set(
             &fixture.db,
             Path::root(),
             "realize.trash.expiration",
@@ -1087,12 +1172,9 @@ archive:1 modified:phJYEP8TihveNo6aOJCxLxq34AAOhSYayisOMnod+Kc 8 {} 100%",
     #[test]
     fn get_and_set_expiration() -> anyhow::Result<()> {
         let fixture = Fixture::setup()?;
-        assert_eq!(
-            "",
-            super::get(&fixture.db, Path::root(), "realize.expiration")?
-        );
+        assert_eq!("", get(&fixture.db, Path::root(), "realize.expiration")?);
 
-        super::set(
+        set(
             &fixture.db,
             Path::root(),
             "realize.expiration",
@@ -1107,10 +1189,10 @@ archive:1 modified:phJYEP8TihveNo6aOJCxLxq34AAOhSYayisOMnod+Kc 8 {} 100%",
         );
         assert_eq!(
             "900.000000",
-            super::get(&fixture.db, Path::root(), "realize.expiration")?
+            get(&fixture.db, Path::root(), "realize.expiration")?
         );
 
-        super::set(&fixture.db, Path::root(), "realize.expiration", "".into())?;
+        set(&fixture.db, Path::root(), "realize.expiration", "".into())?;
         assert_eq!(
             DiskUsageConfig::default(),
             fixture.db.settings().borrow().disk_usage
@@ -1125,7 +1207,7 @@ archive:1 modified:phJYEP8TihveNo6aOJCxLxq34AAOhSYayisOMnod+Kc 8 {} 100%",
 
         assert_eq!(
             "total 0 evictable 0 archived 0",
-            super::get(&fixture.db, Path::root(), "realize.disk_usage")?
+            get(&fixture.db, Path::root(), "realize.disk_usage")?
         );
 
         let file = Path::parse("file")?;
@@ -1153,7 +1235,7 @@ archive:1 modified:phJYEP8TihveNo6aOJCxLxq34AAOhSYayisOMnod+Kc 8 {} 100%",
                 "total {} evictable {} archived {}",
                 disk_usage.total, disk_usage.evictable, disk_usage.archived
             ),
-            super::get(&fixture.db, Path::root(), "realize.disk_usage")?
+            get(&fixture.db, Path::root(), "realize.disk_usage")?
         );
 
         Ok(())
