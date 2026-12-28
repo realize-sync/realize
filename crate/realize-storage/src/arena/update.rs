@@ -1,4 +1,4 @@
-use crate::arena::db::ArenaDatabase;
+use crate::arena::db::{ArenaDatabase, ArenaWriteTransaction};
 use crate::arena::index::{self};
 use crate::{Notification, StorageError};
 use realize_types::Peer;
@@ -7,8 +7,34 @@ use std::sync::Arc;
 /// Apply `notification` to the given database.
 ///
 /// The notification must be meant for this arena.
+#[cfg(test)]
 pub(crate) fn apply(
     db: &Arc<ArenaDatabase>,
+    peer: Peer,
+    notification: Notification,
+) -> Result<(), StorageError> {
+    let txn = db.begin_write()?;
+    apply_in_txn(db, txn, peer, notification)
+}
+
+/// Apply `notification` to the given database asynchronously.
+///
+/// The notification must be meant for this arena.
+pub(crate) async fn apply_async(
+    db: &Arc<ArenaDatabase>,
+    peer: Peer,
+    notification: Notification,
+) -> Result<(), StorageError> {
+    db.write_with({
+        let db = Arc::clone(db);
+        move |txn| apply_in_txn(&db, txn, peer, notification)
+    })
+    .await
+}
+
+fn apply_in_txn(
+    db: &ArenaDatabase,
+    txn: ArenaWriteTransaction,
     peer: Peer,
     notification: Notification,
 ) -> Result<(), StorageError> {
@@ -17,7 +43,6 @@ pub(crate) fn apply(
     // UnrealCache::update, is responsible for dispatching properly
     assert_eq!(db.arena(), notification.arena());
 
-    let txn = db.begin_write()?;
     {
         let mut tree = txn.write_tree()?;
         let mut peers = txn.write_peers()?;
