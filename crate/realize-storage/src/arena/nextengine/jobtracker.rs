@@ -6,7 +6,7 @@ use tokio_util::task::JoinMap;
 /// Track processing jobs and associated information.
 pub(super) struct JobTracker {
     job_map: HashMap<PathId, JobId>,
-    join_map: JoinMap<PathId, Result<(), StorageError>>,
+    join_map: JoinMap<(PathId, JobId), Result<(), StorageError>>,
 }
 
 impl JobTracker {
@@ -21,8 +21,11 @@ impl JobTracker {
     ///
     /// Return true if a job was cancelled
     pub(super) fn cancel(&mut self, pathid: PathId, jobid: JobId) -> bool {
-        if self.is_processing(pathid, jobid) {
-            self.cancel_for_path(pathid).is_some()
+        self.join_map.abort(&(pathid, jobid));
+        if self.job_map.get(&pathid).is_some_and(|v| *v == jobid) {
+            self.job_map.remove(&pathid);
+
+            true
         } else {
             false
         }
@@ -37,9 +40,10 @@ impl JobTracker {
     ///
     /// Return the id of the job that was cancelled.
     pub(super) fn cancel_for_path(&mut self, pathid: PathId) -> Option<JobId> {
-        let jobid = self.job_map.remove(&pathid);
-        if jobid.is_some() && self.join_map.abort(&pathid) {
-            jobid
+        if let Some(jobid) = self.job_map.remove(&pathid) {
+            self.join_map.abort(&(pathid, jobid));
+
+            Some(jobid)
         } else {
             None
         }
@@ -52,13 +56,18 @@ impl JobTracker {
 
     /// Schedule processing for the given job.
     ///
+    /// If a job is currently running for the same path, it is aborted.
+    ///
     /// Return the ID of the job that was just replaced, if any.
     pub(super) fn spawn<F>(&mut self, pathid: PathId, jobid: JobId, task: F) -> Option<JobId>
     where
         F: Future<Output = Result<(), StorageError>> + Send + 'static,
     {
         let replaced = self.job_map.insert(pathid, jobid);
-        self.join_map.spawn(pathid, task);
+        if let Some(replaced) = replaced {
+            self.join_map.abort(&(pathid, replaced));
+        }
+        self.join_map.spawn((pathid, jobid), task);
 
         replaced
     }
@@ -67,15 +76,10 @@ impl JobTracker {
     ///
     /// Results don't include cancellations.
     pub(super) async fn join_next(&mut self) -> Option<(PathId, JobId, Option<StorageError>)> {
-        while let Some((pathid, result)) = self.join_map.join_next().await {
-            if self.join_map.contains_key(&pathid) {
-                // Task has already been replaced.
-                continue;
+        while let Some(((pathid, jobid), result)) = self.join_map.join_next().await {
+            if self.job_map.get(&pathid).is_some_and(|v| *v == jobid) {
+                self.job_map.remove(&pathid);
             }
-
-            let Some(jobid) = self.job_map.remove(&pathid) else {
-                continue;
-            };
 
             if result.as_ref().err().is_some_and(|err| err.is_cancelled()) {
                 // Ignore cancellations
