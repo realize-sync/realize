@@ -128,12 +128,7 @@ impl NextEngine {
                             return Ok(());
                         }
                         Some(JobLoopEvent::JobCancelled(pathid, jobid)) => {
-                            if tracker.cancel(pathid, jobid) {
-                                log::debug!(
-                                    "[{}] Stop abandoned job #{jobid} for {pathid:?}",
-                                    self.db.tag()
-                                );
-                            }
+                            self.cancel(pathid, jobid, &mut tracker);
                         }
                         Some(JobLoopEvent::ScheduleJob(pathid)) => {
                             let entry = get_job_entry(&self.db, pathid).await?;
@@ -164,6 +159,16 @@ impl NextEngine {
         }
     }
 
+    /// Cancel a specific job, if it is running.
+    fn cancel(&self, pathid: PathId, jobid: JobId, tracker: &mut JobTracker) {
+        if tracker.cancel(pathid, jobid) {
+            log::debug!(
+                "[{}] Stop abandoned job #{jobid} for {pathid:?}",
+                self.db.tag()
+            );
+        }
+    }
+
     /// Schedule processor for the given job, if any.
     ///
     /// This does nothing if the exact same job is already being processed. Otherwise, it
@@ -185,7 +190,7 @@ impl NextEngine {
         }
 
         // From this point on, we know we're going to cancel or
-        // replace any existing task.
+        // replace any existing task
         if let Some(jobid) = tracker.cancel_for_path(pathid) {
             log::debug!(
                 "[{}] Stop abandoned job #{jobid} for {pathid:?}",
@@ -326,12 +331,7 @@ impl NextEngine {
             processing.remove(&pathid);
         }
         for (pathid, jobid) in processing {
-            if tracker.cancel(pathid, jobid) {
-                log::debug!(
-                    "[{}] Stop abandoned job #{jobid} for {pathid:?}",
-                    self.db.tag()
-                );
-            }
+            self.cancel(pathid, jobid, tracker);
         }
 
         for (pathid, entry) in all_jobs {
