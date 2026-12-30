@@ -20,7 +20,6 @@ mod history;
 pub mod index;
 mod job;
 pub mod mark;
-mod nextengine;
 pub mod notifier;
 mod peer;
 mod processor;
@@ -84,29 +83,28 @@ impl ArenaStorage {
         });
 
         tasks.spawn({
-            let nextengine =
-                nextengine::NextEngine::new(&db, job_retry_strategy, move |db, jobid, job| {
-                    let db = Arc::clone(db);
-                    let mut job_processor = job_processor.clone();
-                    async move {
-                        match job {
-                            StorageJob::External(job) => loop {
-                                let proc = job_processor
-                                    .wait_for(|v| v.as_ref().is_some_and(|w| w.strong_count() > 0))
-                                    .await?
-                                    .as_ref()
-                                    .and_then(Weak::upgrade);
-                                if let Some(proc) = proc {
-                                    return proc.process(db.arena(), jobid, job).await;
-                                }
-                            },
-                            _ => processor::process_job(&db, job)
-                                .await
-                                .map(|r| r.map_err(|e| e.into()))
-                                .unwrap_or_else(|| Ok(JobStatus::Abandoned("not_supported"))),
-                        }
+            let nextengine = engine::Engine::new(&db, job_retry_strategy, move |db, jobid, job| {
+                let db = Arc::clone(db);
+                let mut job_processor = job_processor.clone();
+                async move {
+                    match job {
+                        StorageJob::External(job) => loop {
+                            let proc = job_processor
+                                .wait_for(|v| v.as_ref().is_some_and(|w| w.strong_count() > 0))
+                                .await?
+                                .as_ref()
+                                .and_then(Weak::upgrade);
+                            if let Some(proc) = proc {
+                                return proc.process(db.arena(), jobid, job).await;
+                            }
+                        },
+                        _ => processor::process_job(&db, job)
+                            .await
+                            .map(|r| r.map_err(|e| e.into()))
+                            .unwrap_or_else(|| Ok(JobStatus::Abandoned("not_supported"))),
                     }
-                });
+                }
+            });
             let shutdown = shutdown.clone();
             let arena = db.arena();
 
