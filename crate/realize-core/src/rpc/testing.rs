@@ -1,3 +1,4 @@
+use crate::consensus::transfer::Transfer;
 use crate::rpc::PeerStatus;
 
 use super::Household;
@@ -7,12 +8,14 @@ use realize_network::Server;
 use realize_network::hostport::HostPort;
 use realize_network::testing::TestingPeers;
 use realize_storage::Blob;
+use realize_storage::JobProcessorGuard;
 use realize_storage::Storage;
 use realize_storage::Version;
 use realize_storage::utils::hash;
 use realize_storage::{self, Filesystem};
 use realize_types::Path;
 use realize_types::{Arena, Hash, Peer};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -32,6 +35,7 @@ pub struct HouseholdFixture {
     peer_storage: HashMap<Peer, Arc<Storage>>,
     tempdir: TempDir,
     servers: HashMap<Peer, Arc<Server>>,
+    guards: RefCell<Vec<JobProcessorGuard>>,
 }
 
 impl HouseholdFixture {
@@ -72,6 +76,7 @@ impl HouseholdFixture {
             peer_storage,
             tempdir,
             servers: HashMap::new(),
+            guards: RefCell::new(vec![]),
         })
     }
 
@@ -233,7 +238,12 @@ impl HouseholdFixture {
             .get(&peer)
             .ok_or_else(|| anyhow::anyhow!("unknown peer: {peer}"))?;
 
-        Household::spawn(local, self.peers.networking(peer)?, storage.clone())
+        let household = Household::spawn(local, self.peers.networking(peer)?, storage.clone())?;
+
+        let guard = storage.set_job_processor(Transfer::new(&household, storage, true, 2))?;
+        self.guards.borrow_mut().push(guard);
+
+        Ok(household)
     }
 }
 

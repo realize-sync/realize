@@ -85,6 +85,8 @@ impl Drop for JobProcessorGuard {
                 .is_some_and(|w| std::ptr::addr_eq(w.as_ptr(), ptr))
             {
                 *current = None;
+                log::trace!("JobProcessor released; downloads disabled");
+
                 true
             } else {
                 false
@@ -239,6 +241,7 @@ impl Storage {
         &self,
         processor: P,
     ) -> Result<JobProcessorGuard, StorageError> {
+        log::trace!("JobProcessor specified; will handle downloads");
         let processor: Arc<dyn DynJobProcessor> = Arc::new(processor);
         let weak = Arc::downgrade(&processor);
         self.job_processor_watch_tx
