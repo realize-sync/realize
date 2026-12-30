@@ -359,6 +359,7 @@ mod tests {
     use super::*;
     use crate::consensus::progress::ByteCountProgress;
     use crate::consensus::types::JobAction;
+    use crate::consensus::types::TransferState;
     use realize_types::Peer;
     use std::collections::HashMap;
     use std::future;
@@ -369,14 +370,6 @@ mod tests {
     use tokio::sync::{Barrier, Notify, mpsc, oneshot};
     use tokio::task;
     use tokio::time;
-
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    enum JobNotifState {
-        Pending,
-        Running,
-        Stopped,
-        Idle,
-    }
 
     /// Assert that every job's notification sequence follows the valid state
     /// transitions:
@@ -389,27 +382,27 @@ mod tests {
         notifications: &[TransferNotification],
         expected_jobs: &[(Arena, JobId)],
     ) -> anyhow::Result<()> {
-        let mut states: HashMap<(Arena, JobId), JobNotifState> = HashMap::new();
+        let mut states: HashMap<(Arena, JobId), TransferState> = HashMap::new();
         for notif in notifications {
             let key = notif.global_job_id();
             let prev = states.get(&key).copied();
             let next = match (prev, notif) {
-                (None, TransferNotification::Pending { .. }) => JobNotifState::Pending,
-                (Some(JobNotifState::Stopped), TransferNotification::Pending { .. }) => {
-                    JobNotifState::Pending
+                (None, TransferNotification::Pending { .. }) => TransferState::Pending,
+                (Some(TransferState::Stopped), TransferNotification::Pending { .. }) => {
+                    TransferState::Pending
                 }
-                (Some(JobNotifState::Pending), TransferNotification::Start { .. }) => {
-                    JobNotifState::Running
+                (Some(TransferState::Pending), TransferNotification::Start { .. }) => {
+                    TransferState::Running
                 }
-                (Some(JobNotifState::Pending), TransferNotification::Idle { .. }) => {
-                    JobNotifState::Idle
+                (Some(TransferState::Pending), TransferNotification::Idle { .. }) => {
+                    TransferState::Idle
                 }
-                (Some(JobNotifState::Running), TransferNotification::UpdateAction { .. })
-                | (Some(JobNotifState::Running), TransferNotification::UpdateByteCount { .. }) => {
-                    JobNotifState::Running
+                (Some(TransferState::Running), TransferNotification::UpdateAction { .. })
+                | (Some(TransferState::Running), TransferNotification::UpdateByteCount { .. }) => {
+                    TransferState::Running
                 }
-                (Some(JobNotifState::Running), TransferNotification::Stop { .. }) => {
-                    JobNotifState::Stopped
+                (Some(TransferState::Running), TransferNotification::Stop { .. }) => {
+                    TransferState::Stopped
                 }
                 _ => {
                     anyhow::bail!("invalid transition for {key:?}: state {prev:?} -> {notif:?}");
@@ -423,7 +416,7 @@ mod tests {
             anyhow::ensure!(
                 matches!(
                     final_state,
-                    Some(JobNotifState::Stopped | JobNotifState::Idle)
+                    Some(TransferState::Stopped | TransferState::Idle)
                 ),
                 "expected job {key:?} to end in Stopped or Idle, got {final_state:?}"
             );
@@ -431,7 +424,7 @@ mod tests {
 
         for (key, state) in states {
             anyhow::ensure!(
-                matches!(state, JobNotifState::Stopped | JobNotifState::Idle),
+                matches!(state, TransferState::Stopped | TransferState::Idle),
                 "job {key:?} ended in non-terminal state {state:?}"
             );
         }

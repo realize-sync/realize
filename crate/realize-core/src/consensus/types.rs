@@ -1,7 +1,9 @@
 use realize_storage::{JobId, JobStatus};
 use realize_types::Arena;
 
-/// Notifications broadcast by [Transfer].
+/// States of jobs handled by [Transfer].
+///
+/// An unknown job is in state `Idle`.
 ///
 /// When a job is picked up, it is immediately reported as `Pending`
 /// and remains in that state while waiting to be processed.
@@ -10,38 +12,53 @@ use realize_types::Arena;
 /// made the job unnecessary, the previously pending job is reported
 /// as `Idle`.
 ///
-/// Start state is `Pending`. End states are `Stop` and `Idle`.
+/// Start state is `Idle`. End states are `Stop` and `Idle`.
 ///
 /// Valid state transitions:
+/// - `Idle` -> `Pending`
 /// - `Pending` -> `Idle`
 /// - `Pending` -> `Start`
 /// - `Start` -> `Stop`
 /// - `Start` -> `Stop`
 /// - `Stop` -> `Pending`
+#[derive(Debug, Clone, PartialEq, Eq, Copy)]
+pub enum TransferState {
+    Idle,
+    Pending,
+    Running,
+    Stopped,
+}
+
+/// Notifications broadcast by [Transfer].
+///
+/// When a job is picked up, it is immediately reported as `Pending`
+/// and remains in that state while waiting to be processed.
 ///
 /// UpdateAction` and `UpdateByteCount` aren't really state
-/// transitions. They're only sent while in `Start` state, so may
+/// transitions. They're only sent while in `Running` state, so may
 /// appear any time between `Start` and `Stop`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum TransferNotification {
-    /// Report a new job, in `Pending` state.
+    /// Report a new job, in [TransferState::Pending] state.
     Pending { arena: Arena, job_id: JobId },
 
-    /// Report a new job, in `Idle` state.
+    /// Report a new job, in [TransferState::Idle] state.
     Idle { arena: Arena, job_id: JobId },
 
-    /// Start processing a pending job.
+    /// Start processing a pending job, entering the [TransferState::Running] state.
     Start { arena: Arena, job_id: JobId },
 
-    /// Stop processing the job. [JobStatus] specifies the new status
-    /// of the job.
+    /// Stop processing the job, entering the [TransferState::Stop].
+    ///
+    /// [JobStatus] specifies the new status of the job.
     Stop {
         arena: Arena,
         job_id: JobId,
         progress: JobStatus,
     },
 
-    /// Report a specific action taken by the job.
+    /// Report a specific action taken by the job while in
+    /// [TransferState::Running] state.
     ///
     /// Any byte count progress previously reported should be
     /// considered invalid after this notification and until the next
@@ -52,7 +69,8 @@ pub enum TransferNotification {
         action: JobAction,
     },
 
-    /// Report bytecount update, such as for a copy or a download job.
+    /// Report bytecount update, such as for a copy or a download job while
+    /// in [TransferState::Running] state.
     ///
     /// Not all jobs emit such updates.
     UpdateByteCount {
