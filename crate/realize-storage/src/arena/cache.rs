@@ -2359,7 +2359,6 @@ mod tests {
     use super::*;
     use crate::arena::blob::BlobExt;
     use crate::arena::db::ArenaDatabase;
-    use crate::arena::dirty::DirtyReadOperations;
     use crate::arena::history::HistoryReadOperations;
     use crate::arena::notifier::Notification;
     use crate::arena::tree::{TreeExt, TreeLoc, TreeReadOperations};
@@ -2379,6 +2378,7 @@ mod tests {
     use std::sync::Arc;
     use std::u64;
     use tokio::io::AsyncReadExt;
+    use tokio::sync::broadcast;
 
     const TEST_TIME: u64 = 1234567890;
 
@@ -2442,6 +2442,33 @@ mod tests {
                 datadir,
                 _tempdir: tempdir,
             })
+        }
+
+        fn collect_dirt(&self) -> DirtCollector {
+            DirtCollector::start(&self.db)
+        }
+
+        async fn collect_paths(
+            &self,
+            collector: DirtCollector,
+        ) -> Result<HashSet<Path>, StorageError> {
+            let pathids = collector.collect().await;
+
+            self.backtrack_all(pathids)
+        }
+
+        /// Convert all pathids in the given set to paths.
+        fn backtrack_all(&self, pathids: HashSet<PathId>) -> Result<HashSet<Path>, StorageError> {
+            let mut ret = HashSet::new();
+            let txn = self.db.begin_read()?;
+            let tree = txn.read_tree()?;
+            for pathid in pathids {
+                if let Ok(path) = tree.backtrack(pathid) {
+                    ret.insert(path);
+                }
+            }
+
+            Ok(ret)
         }
 
         fn dir_metadata<'b, L: Into<TreeLoc<'b>>>(
@@ -2556,32 +2583,6 @@ mod tests {
             Ok(blobs.get(&tree, loc)?.is_some())
         }
 
-        fn clear_dirty(&self) -> Result<(), StorageError> {
-            let txn = self.db.begin_write()?;
-            clear_dirty(&mut txn.write_dirty()?)?;
-            txn.commit()?;
-
-            Ok(())
-        }
-
-        fn dirty_pathids(&self) -> Result<HashSet<PathId>, StorageError> {
-            let txn = self.db.begin_read()?;
-            let dirty = txn.read_dirty()?;
-
-            dirty_pathids(&dirty)
-        }
-
-        fn dirty_paths(&self) -> Result<HashSet<Path>, StorageError> {
-            let pathids = self.dirty_pathids()?;
-            let txn = self.db.begin_read()?;
-            let tree = txn.read_tree()?;
-
-            Ok(pathids
-                .into_iter()
-                .filter_map(|i| tree.backtrack(i).ok())
-                .collect())
-        }
-
         fn list_alternatives<'b, L: Into<TreeLoc<'b>>>(
             &self,
             loc: L,
@@ -2635,6 +2636,35 @@ mod tests {
         }
     }
 
+    /// Test helper for collecting pathids marked dirty sent out when
+    /// transactions commit.
+    ///
+    /// For uncommitted use [WritableOpenDirty::dirty_pathids]
+    pub(crate) struct DirtCollector {
+        receiver: broadcast::Receiver<PathId>,
+    }
+
+    impl DirtCollector {
+        /// Start collecting pathids sent when transactions commit.
+        pub(crate) fn start(db: &ArenaDatabase) -> Self {
+            Self {
+                receiver: db.dirty().subscribe(),
+            }
+        }
+
+        /// Collect dirty pathids as a vector.
+        pub(crate) async fn collect(mut self) -> HashSet<PathId> {
+            let mut ret = HashSet::new();
+            while !self.receiver.is_empty()
+                && let Ok(pathid) = self.receiver.recv().await
+            {
+                ret.insert(pathid);
+            }
+
+            ret
+        }
+    }
+
     /// Return a value to pass to `collect_history_entries` to ignore
     /// all history entries before this point.
     fn history_start(
@@ -2657,34 +2687,6 @@ mod tests {
             .history(history_start..)
             .map(|res| res.map(|(_, e)| e))
             .collect()
-    }
-
-    fn clear_dirty(dirty: &mut WritableOpenDirty) -> Result<(), StorageError> {
-        dirty.delete_range(0, 99)?;
-
-        Ok(())
-    }
-
-    fn dirty_pathids(
-        dirty: &impl crate::arena::dirty::DirtyReadOperations,
-    ) -> Result<HashSet<PathId>, StorageError> {
-        let mut start = 0;
-        let mut ret = HashSet::new();
-        while let Some((pathid, counter)) = dirty.next_dirty(start)? {
-            ret.insert(pathid);
-            start = counter + 1;
-        }
-        Ok(ret)
-    }
-
-    fn dirty_paths(
-        dirty: &impl DirtyReadOperations,
-        tree: &impl TreeReadOperations,
-    ) -> Result<HashSet<Path>, StorageError> {
-        Ok(dirty_pathids(dirty)?
-            .into_iter()
-            .filter_map(|i| tree.backtrack(i).ok())
-            .collect())
     }
 
     #[tokio::test]
@@ -2801,8 +2803,12 @@ mod tests {
         let fixture = Fixture::setup_with_arena(test_arena())?;
         let file_path = Path::parse("a/b/c.txt")?;
 
+        let collector = fixture.collect_dirt();
         fixture.add_to_cache(&file_path, 100, test_time())?;
-        assert_eq!(HashSet::from([file_path.clone()]), fixture.dirty_paths()?);
+        assert_eq!(
+            HashSet::from([file_path.clone()]),
+            fixture.collect_paths(collector).await?
+        );
 
         Ok(())
     }
@@ -2932,8 +2938,7 @@ mod tests {
                 hash: test_hash(),
             },
         )?;
-        fixture.clear_dirty()?;
-
+        let collector = fixture.collect_dirt();
         update::apply(
             &fixture.db,
             peer,
@@ -2947,7 +2952,10 @@ mod tests {
                 old_hash: test_hash(),
             },
         )?;
-        assert_eq!(HashSet::from([file_path.clone()]), fixture.dirty_paths()?);
+        assert_eq!(
+            HashSet::from([file_path.clone()]),
+            fixture.collect_paths(collector).await?
+        );
 
         Ok(())
     }
@@ -2971,8 +2979,7 @@ mod tests {
                 hash: Hash([1u8; 32]),
             },
         )?;
-        fixture.clear_dirty()?;
-
+        let collector = fixture.collect_dirt();
         // Replace is ignored because old_hash != current hash.
         update::apply(
             &fixture.db,
@@ -2987,7 +2994,7 @@ mod tests {
                 old_hash: Hash([2u8; 32]),
             },
         )?;
-        assert_eq!(HashSet::new(), fixture.dirty_paths()?);
+        assert_eq!(HashSet::new(), fixture.collect_paths(collector).await?);
 
         Ok(())
     }
@@ -3111,9 +3118,9 @@ mod tests {
         let tree = txn.read_tree()?;
         let pathid = tree.resolve(&file_path)?.unwrap();
 
-        fixture.clear_dirty()?;
+        let collector = fixture.collect_dirt();
         fixture.remove_from_cache(&file_path)?;
-        assert_eq!(HashSet::from([pathid]), fixture.dirty_pathids()?);
+        assert_eq!(HashSet::from([pathid]), collector.collect().await);
 
         Ok(())
     }
@@ -4621,7 +4628,6 @@ mod tests {
         let mtime = test_time();
 
         fixture.add_to_cache(&file_path, 100, mtime)?;
-        fixture.clear_dirty()?;
 
         let arena_root = fixture.db.tree().root();
         let txn = fixture.db.begin_write()?;
@@ -4647,7 +4653,7 @@ mod tests {
         assert!(cache.metadata(&tree, (arena_root, "file.txt"))?.is_none(),);
         assert!(cache.metadata(&tree, pathid)?.is_none(),);
 
-        assert_eq!(HashSet::from([pathid]), dirty_pathids(&dirty)?);
+        assert_eq!(HashSet::from([pathid]), dirty.dirty_pathids());
 
         assert!(cache.dir_mtime(&tree, arena_root)? > dir_mtime_before);
 
@@ -4718,8 +4724,8 @@ mod tests {
             6,
             hash.clone(),
         )?;
-        clear_dirty(&mut dirty)?;
 
+        dirty.clear_dirty();
         cache
             .branch(
                 &mut tree,
@@ -4733,7 +4739,7 @@ mod tests {
 
         assert_eq!(
             HashSet::from([dest_path.clone()]),
-            dirty_paths(&dirty, &tree)?
+            dirty.dirty_paths(&tree)?
         );
 
         let (_, history_entry) = history.history(0..).last().unwrap().unwrap();
@@ -4804,7 +4810,8 @@ mod tests {
             hash::digest("test"),
         )?;
 
-        clear_dirty(&mut dirty)?;
+        dirty.clear_dirty();
+
         cache
             .branch(
                 &mut tree,
@@ -4826,7 +4833,7 @@ mod tests {
 
         assert_eq!(
             HashSet::from([dest_path.clone()]),
-            dirty_paths(&dirty, &tree)?
+            dirty.dirty_paths(&tree)?
         );
 
         let (_, last_history_entry) = history.history(0..).last().unwrap().unwrap();
@@ -5355,7 +5362,7 @@ mod tests {
         )?;
 
         let source_pathid = tree.expect(&source_path)?;
-        clear_dirty(&mut dirty)?;
+        dirty.clear_dirty();
         cache.rename(
             &mut tree,
             &mut blobs,
@@ -5384,7 +5391,7 @@ mod tests {
         let dest_pathid = tree.expect(&dest_path)?;
         assert_eq!(
             HashSet::from([source_pathid, dest_pathid]),
-            dirty_pathids(&dirty)?
+            dirty.dirty_pathids()
         );
 
         // inodes are swapped
@@ -5540,7 +5547,7 @@ mod tests {
         assert!(!dest_realpath.exists());
 
         let history_start = history_start(&history)?;
-        clear_dirty(&mut dirty)?;
+        dirty.clear_dirty();
         cache.rename(
             &mut tree,
             &mut blobs,
@@ -5566,7 +5573,7 @@ mod tests {
 
         // Check dirty entries
         let dest_pathid = tree.expect(&dest_path)?;
-        let dirty_set = dirty_pathids(&dirty)?;
+        let dirty_set = dirty.dirty_pathids();
         assert!(dirty_set.contains(&source_pathid));
         assert!(dirty_set.contains(&dest_pathid));
 
@@ -5943,7 +5950,7 @@ mod tests {
         let file3_pathid = tree.resolve(&file3_path)?.unwrap();
 
         let source_dir_pathid = tree.expect(&source_dir)?;
-        clear_dirty(&mut dirty)?;
+        dirty.clear_dirty();
         let history_start = history_start(&history)?;
         // Perform the directory rename
         cache.rename(
@@ -6021,7 +6028,7 @@ mod tests {
                 moved_file2_pathid,
                 moved_file3_pathid
             ]),
-            dirty_pathids(&dirty)?
+            dirty.dirty_pathids(),
         );
 
         // Directory inode should be swapped - at least for the top
@@ -6521,7 +6528,7 @@ mod tests {
         let mut dirty = txn.write_dirty()?;
         let mut history = txn.write_history()?;
 
-        clear_dirty(&mut dirty)?;
+        dirty.clear_dirty();
         let history_start = history_start(&history)?;
 
         // Add a file
@@ -6540,7 +6547,7 @@ mod tests {
         assert!(cache.has_local_file(&tree, &path)?);
 
         // Verify the path was marked dirty
-        assert!(dirty_paths(&dirty, &tree)?.contains(&path));
+        assert!(dirty.dirty_paths(&tree)?.contains(&path));
 
         // Verify history entry was added (Add entry)
         let history_entries = collect_history_entries(&history, history_start)?;
@@ -6572,9 +6579,6 @@ mod tests {
         let mut dirty = txn.write_dirty()?;
         let mut history = txn.write_history()?;
 
-        // Clear any existing dirty entries
-        clear_dirty(&mut dirty)?;
-
         // Add initial file
         cache.index(
             &mut tree,
@@ -6587,7 +6591,7 @@ mod tests {
             hash1.clone(),
         )?;
 
-        clear_dirty(&mut dirty)?;
+        dirty.clear_dirty();
 
         // Replace the file with new content
         let contents2 = "replaced content with different data";
@@ -6610,7 +6614,7 @@ mod tests {
         assert_eq!(entry.hash, hash2);
 
         // The path was marked dirty
-        let dirty_paths = dirty_paths(&dirty, &tree)?;
+        let dirty_paths = dirty.dirty_paths(&tree)?;
         assert!(dirty_paths.contains(&path));
 
         // History was updated
@@ -6652,7 +6656,7 @@ mod tests {
         )?;
 
         let history_start = history_start(&history)?;
-        clear_dirty(&mut dirty)?;
+        dirty.clear_dirty();
 
         // Remove the file
         let removed =
@@ -6663,7 +6667,7 @@ mod tests {
         assert!(!cache.has_local_file(&tree, &path)?);
 
         // Verify the path was marked dirty
-        assert_eq!(HashSet::from([pathid]), dirty_pathids(&dirty)?);
+        assert_eq!(HashSet::from([pathid]), dirty.dirty_pathids());
 
         assert_eq!(
             vec![HistoryTableEntry::Remove(path.clone(), hash)],
@@ -6716,7 +6720,7 @@ mod tests {
             hash2.clone(),
         )?;
 
-        clear_dirty(&mut dirty)?;
+        dirty.clear_dirty();
         let history_start = history_start(&history)?;
 
         // Remove the directory
@@ -6733,7 +6737,7 @@ mod tests {
         assert!(!cache.has_local_file(&tree, &path2)?);
 
         // Verify the paths were marked dirty
-        assert_eq!(HashSet::from([pathid1, pathid2]), dirty_pathids(&dirty)?);
+        assert_eq!(HashSet::from([pathid1, pathid2]), dirty.dirty_pathids());
 
         // Verify history entries were added (2 Add + 2 Remove entries)
         let history_entries = collect_history_entries(&history, history_start)?;
@@ -7021,14 +7025,14 @@ mod tests {
         )?;
 
         let history_start = history_start(&history)?;
-        clear_dirty(&mut dirty)?;
+        dirty.clear_dirty();
         cache.unindex(&mut tree, &mut blobs, &mut history, &mut dirty, &path)?;
 
         // path is not index inymore, but is still in the index as a
         // local file.
         assert_eq!(None, cache.indexed(&tree, &path)?);
         assert!(cache.has_local_file(&tree, &path)?);
-        assert_eq!(HashSet::from([path.clone()]), dirty_paths(&dirty, &tree)?);
+        assert_eq!(HashSet::from([path.clone()]), dirty.dirty_paths(&tree)?,);
 
         // The file has been reported as having been removed.
         assert_eq!(
@@ -7991,7 +7995,7 @@ mod tests {
             );
         }
 
-        fixture.clear_dirty()?;
+        let collector = fixture.collect_dirt();
 
         // Peer drops the file -> must mark dirty and cancel the obsolete Unrealize job.
         update::apply(
@@ -8005,7 +8009,10 @@ mod tests {
             },
         )?;
 
-        assert_eq!(HashSet::from([file_path.clone()]), fixture.dirty_paths()?);
+        assert_eq!(
+            HashSet::from([file_path.clone()]),
+            fixture.collect_paths(collector).await?
+        );
         {
             let txn = fixture.db.begin_read()?;
             assert_eq!(None, txn.read_jobs()?.get(&txn.read_tree()?, &file_path)?);
@@ -8033,7 +8040,7 @@ mod tests {
                 hash: Hash([1u8; 32]),
             },
         )?;
-        fixture.clear_dirty()?;
+        let collector = fixture.collect_dirt();
 
         // Drop with wrong hash is ignored and must not mark dirty.
         update::apply(
@@ -8047,7 +8054,7 @@ mod tests {
             },
         )?;
 
-        assert_eq!(HashSet::new(), fixture.dirty_paths()?);
+        assert_eq!(HashSet::new(), fixture.collect_paths(collector).await?);
 
         Ok(())
     }
@@ -8116,7 +8123,7 @@ mod tests {
             );
         }
 
-        fixture.clear_dirty()?;
+        let collector = fixture.collect_dirt();
 
         // Peer completes catchup without the file -> peer entry removed, local file marked dirty
         // and Unrealize job cancelled.
@@ -8133,7 +8140,10 @@ mod tests {
             txn.commit()?;
         }
 
-        assert_eq!(HashSet::from([file_path.clone()]), fixture.dirty_paths()?);
+        assert_eq!(
+            HashSet::from([file_path.clone()]),
+            fixture.collect_paths(collector).await?
+        );
         {
             let txn = fixture.db.begin_read()?;
             assert_eq!(None, txn.read_jobs()?.get(&txn.read_tree()?, &file_path)?);
@@ -8144,9 +8154,9 @@ mod tests {
 
     #[tokio::test]
     async fn blob_eviction_replaces_protect_job_with_download() -> anyhow::Result<()> {
+        use crate::Job;
         use crate::arena::job::JobExt;
         use crate::arena::types::StorageJob;
-        use crate::Job;
 
         let arena = test_arena();
         let fixture = Fixture::setup_with_arena(arena)?;
@@ -8193,7 +8203,7 @@ mod tests {
             );
         }
 
-        fixture.clear_dirty()?;
+        let collector = fixture.collect_dirt();
 
         // Evict the unprotected blob -> must mark dirty and transition job to Download.
         {
@@ -8207,7 +8217,10 @@ mod tests {
             txn.commit()?;
         }
 
-        assert_eq!(HashSet::from([file_path.clone()]), fixture.dirty_paths()?);
+        assert_eq!(
+            HashSet::from([file_path.clone()]),
+            fixture.collect_paths(collector).await?
+        );
         {
             let txn = fixture.db.begin_read()?;
             assert_eq!(

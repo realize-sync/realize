@@ -327,7 +327,7 @@ mod tests {
     use realize_types::Arena;
 
     use super::*;
-    use crate::arena::{db::ArenaDatabase, dirty::DirtyReadOperations};
+    use crate::arena::db::ArenaDatabase;
     use realize_types::Path;
     use std::{collections::HashSet, sync::Arc};
 
@@ -348,31 +348,6 @@ mod tests {
                 _tempdir: tempdir,
             })
         }
-    }
-
-    fn clear_dirty(dirty: &mut WritableOpenDirty) -> Result<(), StorageError> {
-        dirty.delete_range(0, 999)
-    }
-
-    fn dirty_pathids(dirty: &impl DirtyReadOperations) -> Result<HashSet<PathId>, StorageError> {
-        let mut start = 0;
-        let mut pathids = HashSet::new();
-        while let Some((pathid, counter)) = dirty.next_dirty(start)? {
-            pathids.insert(pathid);
-            start = counter + 1;
-        }
-
-        Ok(pathids)
-    }
-
-    fn dirty_paths(
-        dirty: &impl DirtyReadOperations,
-        tree: &impl TreeReadOperations,
-    ) -> Result<HashSet<Path>, StorageError> {
-        Ok(dirty_pathids(dirty)?
-            .into_iter()
-            .filter_map(|i| tree.backtrack(i).ok())
-            .collect())
     }
 
     #[test]
@@ -554,9 +529,9 @@ mod tests {
 
         assert_eq!(
             HashSet::from([Path::parse("foo/qux/quux")?]),
-            dirty_paths(&dirty, &tree)?
+            dirty.dirty_paths(&tree)?
         );
-        clear_dirty(&mut dirty)?;
+        dirty.clear_dirty();
 
         mark.set(&mut tree, &mut dirty, Path::parse("foo")?, Mark::Own)?;
         assert_eq!(
@@ -567,9 +542,9 @@ mod tests {
                 Path::parse("foo/bar")?,
                 Path::parse("foo/bar/baz")?,
             ]),
-            dirty_paths(&dirty, &tree)?
+            dirty.dirty_paths(&tree)?
         );
-        clear_dirty(&mut dirty)?;
+        dirty.clear_dirty();
 
         mark.set(&mut tree, &mut dirty, root, Mark::Keep)?;
         assert_eq!(
@@ -581,7 +556,7 @@ mod tests {
                 Path::parse("foo/bar/baz")?,
                 Path::parse("waldo")?,
             ]),
-            dirty_paths(&dirty, &tree)?
+            dirty.dirty_paths(&tree)?
         );
 
         Ok(())
@@ -599,12 +574,12 @@ mod tests {
         tree.setup(Path::parse("foo/qux/quux")?)?;
 
         mark.set(&mut tree, &mut dirty, Path::parse("foo/qux")?, Mark::Keep)?;
-        clear_dirty(&mut dirty)?;
+        dirty.clear_dirty();
 
         mark.clear(&mut tree, &mut dirty, Path::parse("foo/qux")?)?;
         assert_eq!(
             HashSet::from([Path::parse("foo/qux")?, Path::parse("foo/qux/quux")?,]),
-            dirty_paths(&dirty, &tree)?
+            dirty.dirty_paths(&tree)?
         );
 
         Ok(())
@@ -623,7 +598,7 @@ mod tests {
         tree.setup(Path::parse("qux/quux")?)?;
 
         mark.set(&mut tree, &mut dirty, root, Mark::Keep)?;
-        clear_dirty(&mut dirty)?;
+        dirty.clear_dirty();
 
         mark.clear(&mut tree, &mut dirty, root)?;
         assert_eq!(
@@ -634,7 +609,7 @@ mod tests {
                 Path::parse("qux")?,
                 Path::parse("qux/quux")?,
             ]),
-            dirty_paths(&dirty, &tree)?
+            dirty.dirty_paths(&tree)?
         );
 
         Ok(())
@@ -653,7 +628,7 @@ mod tests {
 
         // nothing to clear
         mark.clear(&mut tree, &mut dirty, Path::parse("foo/qux")?)?;
-        assert_eq!(HashSet::new(), dirty_paths(&dirty, &tree)?);
+        assert_eq!(HashSet::new(), dirty.dirty_paths(&tree)?);
 
         Ok(())
     }
@@ -676,7 +651,7 @@ mod tests {
             Path::parse("foo/qux")?,
             Mark::default(),
         )?;
-        assert_eq!(HashSet::new(), dirty_paths(&dirty, &tree)?);
+        assert_eq!(HashSet::new(), dirty.dirty_paths(&tree)?);
 
         Ok(())
     }

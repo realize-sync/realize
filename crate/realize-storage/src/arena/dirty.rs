@@ -8,11 +8,15 @@ use realize_types::UnixTime;
 use redb::{ReadableTable, Table};
 use std::collections::HashSet;
 use std::time::Duration;
+#[cfg(test)]
+use tokio::sync::broadcast;
 use tokio::sync::watch;
 
 pub(crate) struct Dirty {
     watch_tx: watch::Sender<u64>,
     _watch_rx: watch::Receiver<u64>,
+    #[cfg(test)]
+    dirty_tx: broadcast::Sender<PathId>,
 }
 
 impl Dirty {
@@ -23,12 +27,28 @@ impl Dirty {
         Ok(Self {
             watch_tx,
             _watch_rx: watch_rx,
+            #[cfg(test)]
+            dirty_tx: broadcast::channel(1024).0,
         })
     }
 
     /// Watch for modification to the dirty tables.
     pub(crate) fn watch(&self) -> watch::Receiver<u64> {
         self.watch_tx.subscribe()
+    }
+
+    /// Subscribe to notification of dirty pathids.
+    ///
+    /// Notifications are sent just before a transaction is committed,
+    /// so they're guaranteed to be there when the transaction ends,
+    /// but there may be pathids reported from transactions that are
+    /// never. This is very unsafe and only useful in tests.
+    ///
+    /// When at all possible, prefer using
+    /// [WritableOpenDirty::dirty_pathid] instead.
+    #[cfg(test)]
+    pub(crate) fn subscribe(&self) -> broadcast::Receiver<PathId> {
+        self.dirty_tx.subscribe()
     }
 }
 
@@ -93,6 +113,21 @@ impl<'a> WritableOpenDirty<'a> {
             dirty_pathids: HashSet::new(),
         }
     }
+
+    #[cfg(not(test))]
+    fn send_pathids_for_tests(&self) {}
+
+    #[cfg(test)]
+    fn send_pathids_for_tests(&self) {
+        let dirty_tx = self.dirty.dirty_tx.clone();
+        let pathids = self.dirty_pathids.clone();
+        self.before_commit.add(move |_| {
+            for pathid in pathids {
+                let _ = dirty_tx.send(pathid);
+            }
+            Ok(())
+        });
+    }
 }
 
 impl<'a> Drop for WritableOpenDirty<'a> {
@@ -100,6 +135,7 @@ impl<'a> Drop for WritableOpenDirty<'a> {
         if self.dirty_pathids.is_empty() {
             return;
         }
+        self.send_pathids_for_tests();
         let pathids = std::mem::take(&mut self.dirty_pathids);
         self.before_commit.add(move |txn| {
             let mut tree = txn.write_tree()?;
@@ -360,6 +396,34 @@ impl<'a> WritableOpenDirty<'a> {
         });
 
         Ok(())
+    }
+
+    /// Clear all dirty pathids in this instance.
+    #[cfg(test)]
+    pub(crate) fn clear_dirty(&mut self) {
+        self.dirty_pathids.clear();
+    }
+
+    /// Return all pathids marked dirty in this instance.
+    #[cfg(test)]
+    pub(crate) fn dirty_pathids(&self) -> HashSet<PathId> {
+        self.dirty_pathids.clone()
+    }
+
+    /// Return all paths marked dirty in this instance.
+    #[cfg(test)]
+    pub(crate) fn dirty_paths(
+        &self,
+        tree: &impl TreeReadOperations,
+    ) -> Result<HashSet<realize_types::Path>, StorageError> {
+        let mut ret = HashSet::new();
+        for pathid in self.dirty_pathids.iter() {
+            if let Ok(path) = tree.backtrack(*pathid) {
+                ret.insert(path);
+            }
+        }
+
+        Ok(ret)
     }
 }
 

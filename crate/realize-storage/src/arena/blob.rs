@@ -1828,7 +1828,6 @@ mod tests {
     use super::*;
     use crate::arena::cache::CacheExt;
     use crate::arena::db::{ArenaReadTransaction, ArenaWriteTransaction};
-    use crate::arena::dirty::DirtyReadOperations;
     use crate::arena::types::Version;
     use crate::arena::update;
     use crate::utils::hash;
@@ -1837,6 +1836,7 @@ mod tests {
     use assert_fs::fixture::ChildPath;
     use assert_fs::prelude::*;
     use realize_types::{Arena, ByteRange, Path, Peer, UnixTime};
+    use std::collections::HashSet;
     use std::io::SeekFrom;
     use std::os::unix::fs::MetadataExt;
     use std::sync::Arc;
@@ -3292,7 +3292,7 @@ mod tests {
             let blob_info = blobs.create(&mut tree, &marks, &path, &test_hash(), 100)?;
             assert_eq!(LruQueueId::Cached, blob_info.queue);
 
-            dirty.delete_range(0, 999)?; // clear all
+            dirty.clear_dirty(); // clear all
             blobs.move_to_queue(&tree, &mut dirty, &path, LruQueueId::Protected)?;
 
             let updated_info = blobs.get(&tree, &path)?.unwrap();
@@ -3311,12 +3311,7 @@ mod tests {
                     .collect::<Result<Vec<_>, StorageError>>()?
             );
 
-            assert_eq!(
-                Some(blob_info.blobid),
-                dirty
-                    .next_dirty(0)?
-                    .map(|(pathid, _)| BlobId::from_pathid(pathid))
-            );
+            assert!(dirty_blobids(&dirty).contains(&blob_info.blobid));
         }
         let watch = fixture.db.blobs().watch_disk_usage();
         txn.commit()?;
@@ -3339,7 +3334,7 @@ mod tests {
         let blob_info = blobs.create(&mut tree, &marks, &path, &test_hash(), 100)?;
         assert_eq!(LruQueueId::Protected, blob_info.queue);
 
-        dirty.delete_range(0, 999)?; // clear all
+        dirty.clear_dirty(); // clear all
         blobs.move_to_queue(&tree, &mut dirty, &path, LruQueueId::Cached)?;
 
         let updated_info = blobs.get(&tree, &path)?.unwrap();
@@ -3359,13 +3354,7 @@ mod tests {
         );
 
         assert!(blobs.head(LruQueueId::Protected).next().is_none());
-
-        assert_eq!(
-            Some(blob_info.blobid),
-            dirty
-                .next_dirty(0)?
-                .map(|(pathid, _)| BlobId::from_pathid(pathid))
-        );
+        assert!(dirty_blobids(&dirty).contains(&blob_info.blobid));
         Ok(())
     }
 
@@ -3383,14 +3372,14 @@ mod tests {
         let blob_info = blobs.create(&mut tree, &marks, &path, &test_hash(), 100)?;
         assert_eq!(LruQueueId::Protected, blob_info.queue);
 
-        dirty.delete_range(0, 999)?; // clear all
+        dirty.clear_dirty(); // clear all
         blobs.move_to_queue(&tree, &mut dirty, &path, LruQueueId::Protected)?;
 
         // nothing changed, and the dirty bit wasn't set
         let updated_info = blobs.get(&tree, &path)?.unwrap();
         assert_eq!(LruQueueId::Protected, updated_info.queue);
         assert_eq!(blob_info.blobid, updated_info.blobid);
-        assert!(dirty.next_dirty(0)?.is_none());
+        assert!(dirty.dirty_pathids().is_empty());
 
         Ok(())
     }
@@ -4092,16 +4081,12 @@ mod tests {
         Ok(())
     }
 
-    fn dirty_pathids(
-        dirty: &impl crate::arena::dirty::DirtyReadOperations,
-    ) -> Result<std::collections::HashSet<PathId>, StorageError> {
-        let mut start = 0;
-        let mut ret = std::collections::HashSet::new();
-        while let Some((pathid, counter)) = dirty.next_dirty(start)? {
-            ret.insert(pathid);
-            start = counter + 1;
-        }
-        Ok(ret)
+    fn dirty_blobids(dirty: &WritableOpenDirty) -> HashSet<BlobId> {
+        dirty
+            .dirty_pathids()
+            .into_iter()
+            .map(|pathid| BlobId::from_pathid(pathid))
+            .collect()
     }
 
     #[tokio::test]
@@ -4121,21 +4106,21 @@ mod tests {
             .create_archive(&mut tree, &mut blobs, &path, "archived")?
             .blobid;
 
-        dirty.delete_range(0, 999)?;
+        dirty.clear_dirty();
 
         // Deleting a nonexistent blob does not mark dirty.
         blobs.delete(&mut tree, &mut dirty, BlobId::from_pathid(PathId(999)))?;
-        assert!(dirty_pathids(&dirty)?.is_empty());
+        assert!(dirty.dirty_pathids().is_empty());
 
         // Deleting an archived blob (index > 0) does not mark dirty.
         blobs.delete(&mut tree, &mut dirty, archived)?;
-        assert!(dirty_pathids(&dirty)?.is_empty());
+        assert!(dirty.dirty_pathids().is_empty());
 
         // Deleting a cached blob (index == 0) marks its pathid dirty.
         blobs.delete(&mut tree, &mut dirty, cached)?;
         assert_eq!(
             std::collections::HashSet::from([cached.pathid()]),
-            dirty_pathids(&dirty)?
+            dirty.dirty_pathids()
         );
 
         Ok(())
@@ -4162,17 +4147,16 @@ mod tests {
         }
 
         let du = blobs.disk_usage()?;
-        dirty.delete_range(0, 999)?;
+        dirty.clear_dirty();
 
         // Evict only archived blobs: nothing should be marked dirty.
         blobs.cleanup(&mut tree, &mut dirty, du.evictable - du.archived)?;
-        assert!(dirty_pathids(&dirty)?.is_empty());
+        assert!(dirty.dirty_pathids().is_empty());
 
         // Evict all remaining cached blobs: all cached pathids should be marked dirty.
         blobs.cleanup(&mut tree, &mut dirty, 0)?;
-        let expected: std::collections::HashSet<PathId> =
-            cached.iter().map(|id| id.pathid()).collect();
-        assert_eq!(expected, dirty_pathids(&dirty)?);
+        let expected: HashSet<PathId> = cached.iter().map(|id| id.pathid()).collect();
+        assert_eq!(expected, dirty.dirty_pathids());
 
         Ok(())
     }
@@ -4192,15 +4176,15 @@ mod tests {
             .blobid;
         fixture.create_archive(&mut tree, &mut blobs, &path, "archived")?;
 
-        dirty.delete_range(0, 999)?;
+        dirty.clear_dirty();
 
         blobs.empty_trash(&mut tree, &mut dirty)?;
-        assert!(dirty_pathids(&dirty)?.is_empty());
+        assert!(dirty.dirty_pathids().is_empty());
 
         blobs.empty_cache(&mut tree, &mut dirty)?;
         assert_eq!(
             std::collections::HashSet::from([cached.pathid()]),
-            dirty_pathids(&dirty)?
+            dirty.dirty_pathids()
         );
 
         Ok(())
@@ -4233,7 +4217,7 @@ mod tests {
             blobs.blob_table.insert(id, Holder::with_content(entry)?)?;
         }
 
-        dirty.delete_range(0, 999)?;
+        dirty.clear_dirty();
 
         blobs.expire(
             &mut tree,
@@ -4242,7 +4226,7 @@ mod tests {
             LruQueueId::Archived,
         )?;
         assert!(blobs.get_with_blobid(archived0)?.is_none());
-        assert!(dirty_pathids(&dirty)?.is_empty());
+        assert!(dirty.dirty_pathids().is_empty());
 
         blobs.expire(
             &mut tree,
@@ -4253,7 +4237,7 @@ mod tests {
         assert!(blobs.get_with_blobid(cached0)?.is_none());
         assert_eq!(
             std::collections::HashSet::from([cached0.pathid()]),
-            dirty_pathids(&dirty)?
+            dirty.dirty_pathids()
         );
 
         Ok(())
