@@ -18,7 +18,7 @@ pub mod engine;
 pub mod fs;
 mod history;
 pub mod index;
-mod job;
+pub(crate) mod job;
 pub mod mark;
 pub mod notifier;
 mod peer;

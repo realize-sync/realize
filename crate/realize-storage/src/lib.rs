@@ -1,11 +1,13 @@
 use crate::arena::db::ArenaDatabase;
+use crate::arena::types::JobInfo;
 use crate::config::WatcherConfig;
+use crate::types::PathId;
 use anyhow::Context;
 use arena::{ArenaStorage, reader, rsync};
 use config::StorageConfig;
 use futures::future::BoxFuture;
 use global::db::GlobalDatabase;
-use realize_types::{self, Arena, ByteRange, Delta, Path, Peer, Signature, UnixTime};
+use realize_types::{self, Arena, ByteRange, Delta, Path, Peer, Signature};
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock, Weak};
@@ -319,14 +321,22 @@ impl Storage {
         rsync::diff(&db, path, range, sig).await
     }
 
-    /// Return all pending or active jobs.
-    ///
-    /// The returned set of jobs may include jobs not yet returned by
-    /// the job stream.
-    pub async fn all_jobs(
+    /// Return all jobs for an arena.
+    pub async fn all_jobs(&self, arena: Arena) -> Result<Vec<JobInfo>, StorageError> {
+        let db = self.arena_db(arena)?;
+
+        arena::job::all_jobinfos(&db).await
+    }
+
+    /// Return the job currently available for the given path.
+    pub async fn job_for_pathid(
         &self,
-    ) -> Result<Vec<(Arena, JobId, Job, u32, Option<UnixTime>)>, StorageError> {
-        todo!();
+        arena: Arena,
+        pathid: PathId,
+    ) -> Result<Option<JobInfo>, StorageError> {
+        let db = self.arena_db(arena)?;
+
+        arena::job::jobinfo_for_pathid(&db, pathid).await
     }
 
     /// Return the [ArenaDatabase] for the given arena.

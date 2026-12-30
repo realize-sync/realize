@@ -310,7 +310,7 @@ impl Engine {
 
         if entry
             .as_ref()
-            .is_some_and(|e| tracker.is_processing(pathid, e.id))
+            .is_some_and(|e| tracker.is_processing(pathid, e.jobid))
         {
             // Already running; leave it in place
             return Ok(());
@@ -331,11 +331,11 @@ impl Engine {
         {
             log::debug!(
                 "[{tag}] Start job #{} for {pathid:?}: {:?}",
-                entry.id,
+                entry.jobid,
                 entry.job
             );
 
-            tracker.spawn(pathid, entry.id, {
+            tracker.spawn(pathid, entry.jobid, {
                 let this = Arc::clone(self);
                 async move { this.process_job(pathid, entry).await }
             });
@@ -357,7 +357,7 @@ impl Engine {
     ) -> Result<(), StorageError> {
         let tag = self.db.tag();
         let JobTableEntry {
-            id: jobid,
+            jobid,
             job,
             mut failure_count,
             mut backoff,
@@ -916,7 +916,7 @@ mod tests {
         assert_eq!(3, attempts.load(Ordering::SeqCst));
         assert_eq!(
             Some(JobTableEntry {
-                id: JobId(1),
+                jobid: JobId(1),
                 job: download_job(&path, VERSION_1),
                 failure_count: 3,
                 backoff: None,
@@ -962,7 +962,7 @@ mod tests {
         );
         assert_eq!(
             Some(JobTableEntry {
-                id: JobId(1),
+                jobid: JobId(1),
                 job: download_job(&abandoned_path, VERSION_1),
                 failure_count: 1,
                 backoff: None,
@@ -1408,7 +1408,7 @@ mod tests {
 
         assert_eq!(
             Some(JobTableEntry {
-                id: JobId(1),
+                jobid: JobId(1),
                 job: download_job(&panic_path, VERSION_1),
                 failure_count: 1,
                 backoff: None,
@@ -1496,7 +1496,7 @@ mod tests {
                 Ok(matches!(
                     fixture.get_job(pathid)?,
                     Some(JobTableEntry {
-                        id: JobId(1),
+                        jobid: JobId(1),
                         failure_count: 1,
                         backoff: Some(_),
                         ..

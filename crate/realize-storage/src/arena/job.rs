@@ -1,16 +1,73 @@
+use std::sync::Arc;
+
 use crate::arena::blob::BlobReadOperations;
 use crate::arena::cache::CacheReadOperations;
-use crate::arena::db::{AfterCommit, Tag};
+use crate::arena::db::{AfterCommit, ArenaDatabase, Tag};
 use crate::arena::engine;
 use crate::arena::fs::TreeLoc;
 use crate::arena::tree::{TreeExt, TreeReadOperations, WritableOpenTree};
-use crate::arena::types::{JobTableEntry, StorageJob};
+use crate::arena::types::{JobInfo, JobTableEntry, StorageJob};
 use crate::types::PathId;
 use crate::utils::holder::Holder;
 use crate::{JobId, StorageError};
 use realize_types::UnixTime;
 use redb::{ReadableTable, Table};
 use tokio::sync::broadcast;
+
+/// Return information about all external jobs on the database.
+pub(crate) async fn all_jobinfos(db: &Arc<ArenaDatabase>) -> Result<Vec<JobInfo>, StorageError> {
+    let arena = db.arena();
+    db.read_with(move |txn| {
+        let jobs = txn.read_jobs()?;
+
+        let mut ret = vec![];
+        for job in jobs.all_jobs() {
+            let (pathid, entry) = job?;
+            if let JobTableEntry {
+                jobid,
+                job: StorageJob::External(job),
+                ..
+            } = entry
+            {
+                ret.push(JobInfo {
+                    arena,
+                    pathid,
+                    jobid,
+                    job,
+                });
+            }
+        }
+
+        Ok(ret)
+    })
+    .await
+}
+
+pub(crate) async fn jobinfo_for_pathid(
+    db: &Arc<ArenaDatabase>,
+    pathid: PathId,
+) -> Result<Option<JobInfo>, StorageError> {
+    let arena = db.arena();
+    db.read_with(move |txn| {
+        let jobs = txn.read_jobs()?;
+        if let Some(JobTableEntry {
+            jobid,
+            job: StorageJob::External(job),
+            ..
+        }) = jobs.get_at_pathid(pathid)?
+        {
+            Ok(Some(JobInfo {
+                arena,
+                pathid,
+                jobid,
+                job,
+            }))
+        } else {
+            Ok(None)
+        }
+    })
+    .await
+}
 
 /// Report notable changes to the job table.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -237,12 +294,13 @@ impl<'a> WritableOpenJob<'a> {
                     log::trace!(
                         "[{}] Job #{} cancelled for {pathid}: {:?}",
                         self.tag,
-                        existing.id,
+                        existing.jobid,
                         existing.job
                     );
 
                     tree.remove_and_decref(pathid, &mut self.job_table, pathid)?;
-                    self.events.push(JobEvent::Cancelled(pathid, existing.id));
+                    self.events
+                        .push(JobEvent::Cancelled(pathid, existing.jobid));
 
                     Ok(true)
                 } else {
@@ -272,7 +330,7 @@ impl<'a> WritableOpenJob<'a> {
         jobid: JobId,
     ) -> Result<bool, StorageError> {
         if let Some(mut entry) = self.get_at_pathid(pathid)?
-            && entry.id == jobid
+            && entry.jobid == jobid
         {
             let job = engine::build_job(tree, cache, blobs, marks, pathid)?;
             if job.as_ref().is_some_and(|job| *job == entry.job) {
@@ -314,7 +372,7 @@ impl<'a> WritableOpenJob<'a> {
         backoff: Option<&UnixTime>,
     ) -> Result<bool, StorageError> {
         if let Some(mut entry) = self.get_at_pathid(pathid)?
-            && entry.id == jobid
+            && entry.jobid == jobid
         {
             entry.failure_count += 1;
             entry.backoff = backoff.copied();
@@ -801,7 +859,7 @@ mod tests {
         assert_eq!(
             txn.read_jobs()?.get(&txn.read_tree()?, &path)?,
             Some(JobTableEntry {
-                id: JobId(1),
+                jobid: JobId(1),
                 job: job.clone(),
                 failure_count: 1,
                 backoff: None,
@@ -823,7 +881,7 @@ mod tests {
         assert_eq!(
             txn.read_jobs()?.get(&txn.read_tree()?, &path)?,
             Some(JobTableEntry {
-                id: JobId(1),
+                jobid: JobId(1),
                 job,
                 failure_count: 3,
                 backoff: None,
@@ -935,7 +993,7 @@ mod tests {
         assert_eq!(
             jobs.get(&txn.read_tree()?, &path)?,
             Some(JobTableEntry {
-                id: JobId(1),
+                jobid: JobId(1),
                 job: job.clone(),
                 failure_count: 1,
                 backoff: Some(backoff1),
@@ -948,7 +1006,7 @@ mod tests {
         assert_eq!(
             jobs.get(&txn.read_tree()?, &path)?,
             Some(JobTableEntry {
-                id: JobId(1),
+                jobid: JobId(1),
                 job,
                 failure_count: 2,
                 backoff: Some(backoff2),
@@ -975,7 +1033,7 @@ mod tests {
         assert_eq!(
             jobs.get(&txn.read_tree()?, &path)?,
             Some(JobTableEntry {
-                id: JobId(1),
+                jobid: JobId(1),
                 job: job.clone(),
                 failure_count: 1,
                 backoff: Some(backoff1),
@@ -987,7 +1045,7 @@ mod tests {
         assert_eq!(
             jobs.get(&txn.read_tree()?, &path)?,
             Some(JobTableEntry {
-                id: JobId(1),
+                jobid: JobId(1),
                 job: job.clone(),
                 failure_count: 2,
                 backoff: Some(backoff2),
@@ -999,7 +1057,7 @@ mod tests {
         assert_eq!(
             jobs.get(&txn.read_tree()?, &path)?,
             Some(JobTableEntry {
-                id: JobId(1),
+                jobid: JobId(1),
                 job,
                 failure_count: 3,
                 backoff: None,
@@ -1055,7 +1113,7 @@ mod tests {
             assert_eq!(
                 jobs.get(&txn.read_tree()?, &path)?,
                 Some(JobTableEntry {
-                    id: JobId(1),
+                    jobid: JobId(1),
                     job: job.clone(),
                     failure_count: 1,
                     backoff: Some(backoff),
@@ -1096,7 +1154,7 @@ mod tests {
             assert_eq!(
                 jobs.get_at_pathid(pathid1)?,
                 Some(JobTableEntry {
-                    id: JobId(1),
+                    jobid: JobId(1),
                     job: job1.clone(),
                     failure_count: 1,
                     backoff: Some(backoff),
@@ -1105,7 +1163,7 @@ mod tests {
             assert_eq!(
                 jobs.get_at_pathid(pathid2)?,
                 Some(JobTableEntry {
-                    id: JobId(2),
+                    jobid: JobId(2),
                     job: job2.clone(),
                     failure_count: 1,
                     backoff: None,
@@ -1121,7 +1179,7 @@ mod tests {
         assert_eq!(
             jobs.get_at_pathid(pathid2)?,
             Some(JobTableEntry {
-                id: JobId(2),
+                jobid: JobId(2),
                 job: job2,
                 failure_count: 1,
                 backoff: None,
@@ -1159,7 +1217,7 @@ mod tests {
 
         // Deleting a job also broadcasts its pathid.
         let txn = fixture.db.begin_write()?;
-        let jobid1 = txn.read_jobs()?.get_at_pathid(pathid1)?.unwrap().id;
+        let jobid1 = txn.read_jobs()?.get_at_pathid(pathid1)?.unwrap().jobid;
         fixture.delete_file(&txn, &path1)?;
         txn.commit()?;
         assert_eq!(JobEvent::Cancelled(pathid1, jobid1), sub.blocking_recv()?);
@@ -1178,6 +1236,110 @@ mod tests {
                 download_job(&path1, VERSION_1)
             ))
         );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn all_jobinfos_empty() -> anyhow::Result<()> {
+        let fixture = Fixture::setup()?;
+
+        assert_eq!(all_jobinfos(&fixture.db).await?, vec![]);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn all_jobinfos_returns_only_external_jobs() -> anyhow::Result<()> {
+        let fixture = Fixture::setup()?;
+        let path1 = Path::parse("file1")?;
+        let path2 = Path::parse("file2")?;
+        let internal_path = Path::parse("file3")?;
+
+        let txn = fixture.db.begin_write()?;
+        let pathid1 = fixture.create_file(&txn, &path1)?;
+        let pathid2 = fixture.create_file(&txn, &path2)?;
+        let internal_pathid = fixture.create_file_with_mark(&txn, &internal_path, Mark::Own)?;
+        fixture.complete_download(&txn, &internal_path)?;
+        txn.commit()?;
+
+        // Verify the internal job exists in the job table.
+        let txn = fixture.db.begin_read()?;
+        assert!(matches!(
+            txn.read_jobs()?.get_at_pathid(internal_pathid)?,
+            Some(JobTableEntry {
+                job: StorageJob::Realize { .. },
+                ..
+            })
+        ));
+        drop(txn);
+
+        assert_eq!(
+            all_jobinfos(&fixture.db).await?,
+            vec![
+                JobInfo {
+                    arena: fixture.db.arena(),
+                    pathid: pathid1,
+                    jobid: JobId(1),
+                    job: Job::Download(path1, VERSION_1),
+                },
+                JobInfo {
+                    arena: fixture.db.arena(),
+                    pathid: pathid2,
+                    jobid: JobId(2),
+                    job: Job::Download(path2, VERSION_1),
+                },
+            ]
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn jobinfo_for_pathid_returns_external_job() -> anyhow::Result<()> {
+        let fixture = Fixture::setup()?;
+        let path = some_path();
+
+        let txn = fixture.db.begin_write()?;
+        let pathid = fixture.create_file(&txn, &path)?;
+        txn.commit()?;
+
+        assert_eq!(
+            jobinfo_for_pathid(&fixture.db, pathid).await?,
+            Some(JobInfo {
+                arena: fixture.db.arena(),
+                pathid,
+                jobid: JobId(1),
+                job: Job::Download(path, VERSION_1),
+            })
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn jobinfo_for_pathid_ignores_missing_and_internal_jobs() -> anyhow::Result<()> {
+        let fixture = Fixture::setup()?;
+        let internal_path = some_path();
+
+        let txn = fixture.db.begin_write()?;
+        let internal_pathid = fixture.create_file_with_mark(&txn, &internal_path, Mark::Own)?;
+        fixture.complete_download(&txn, &internal_path)?;
+        txn.commit()?;
+
+        // Verify the internal job exists in the job table.
+        let txn = fixture.db.begin_read()?;
+        assert!(matches!(
+            txn.read_jobs()?.get_at_pathid(internal_pathid)?,
+            Some(JobTableEntry {
+                job: StorageJob::Realize { .. },
+                ..
+            })
+        ));
+        drop(txn);
+
+        assert_eq!(jobinfo_for_pathid(&fixture.db, internal_pathid).await?, None);
+        assert_eq!(jobinfo_for_pathid(&fixture.db, PathId(999)).await?, None);
 
         Ok(())
     }

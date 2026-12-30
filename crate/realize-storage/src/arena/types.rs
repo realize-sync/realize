@@ -572,6 +572,15 @@ impl ByteConvertible<HistoryTableEntry> for HistoryTableEntry {
     }
 }
 
+/// Basic information about a job.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobInfo {
+    pub arena: Arena,
+    pub pathid: PathId,
+    pub jobid: JobId,
+    pub job: Job,
+}
+
 /// Some change the [super::engine::Engine] finds necessary.
 #[derive(Eq, PartialEq, Debug, Clone)]
 pub enum Job {
@@ -628,7 +637,7 @@ pub(crate) enum StorageJob {
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub(crate) struct JobTableEntry {
     /// Unique identifier for the job
-    pub id: JobId,
+    pub jobid: JobId,
     /// The job to execute.
     pub job: StorageJob,
     /// Number of times the job failed.
@@ -640,7 +649,7 @@ pub(crate) struct JobTableEntry {
 impl JobTableEntry {
     pub(crate) fn new(id: JobId, job: StorageJob) -> Self {
         Self {
-            id,
+            jobid: id,
             job,
             failure_count: 0,
             backoff: None,
@@ -663,7 +672,7 @@ impl ByteConvertible<JobTableEntry> for JobTableEntry {
         let job = parse_storage_job(msg.get_job()?)?;
         let backoff = msg.get_backoff();
         Ok(JobTableEntry {
-            id: JobId(msg.get_id()),
+            jobid: JobId(msg.get_id()),
             job,
             failure_count: msg.get_failure_count(),
             backoff: if backoff == 0 {
@@ -679,7 +688,7 @@ impl ByteConvertible<JobTableEntry> for JobTableEntry {
         let mut builder: engine_capnp::job_table_entry::Builder =
             message.init_root::<engine_capnp::job_table_entry::Builder>();
 
-        builder.set_id(self.id.0);
+        builder.set_id(self.jobid.0);
         fill_storage_job(builder.reborrow().init_job(), &self.job);
         builder.set_failure_count(self.failure_count);
         if let Some(t) = self.backoff {
@@ -2142,7 +2151,7 @@ mod tests {
     #[test]
     fn convert_job_table_entry_external_download() -> anyhow::Result<()> {
         let entry = JobTableEntry {
-            id: JobId(24),
+            jobid: JobId(24),
             job: StorageJob::External(Job::Download(
                 realize_types::Path::parse("foo/bar.txt")?,
                 Hash([0xab; 32]),
@@ -2162,7 +2171,7 @@ mod tests {
     #[test]
     fn convert_job_table_entry_unrealize_retry() -> anyhow::Result<()> {
         let entry = JobTableEntry {
-            id: JobId(25),
+            jobid: JobId(25),
             job: StorageJob::Unrealize {
                 pathid: PathId(7),
                 indexed_hash: Hash([0x12; 32]),
@@ -2182,7 +2191,7 @@ mod tests {
     #[test]
     fn convert_job_table_entry_blob_protection() -> anyhow::Result<()> {
         let protect = JobTableEntry {
-            id: JobId(2),
+            jobid: JobId(2),
             job: StorageJob::ProtectBlob(PathId(55)),
             failure_count: 0,
             backoff: None,
@@ -2193,7 +2202,7 @@ mod tests {
         );
 
         let unprotect = JobTableEntry {
-            id: JobId(3),
+            jobid: JobId(3),
             job: StorageJob::UnprotectBlob(PathId(56)),
             failure_count: 4,
             backoff: Some(UnixTime::from_secs(987654321)),
