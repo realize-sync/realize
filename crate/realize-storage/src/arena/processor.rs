@@ -65,99 +65,102 @@ async fn unrealize(
     hash: Hash,
 ) -> Result<JobStatus, StorageError> {
     let _guard = db.cache().inhibit_watcher();
-    enum Ret {
-        Abandon(&'static str),
-        Continue(PathBuf, PathBuf),
-    }
-    let ret = db
-        .write_with({
-            let hash = hash.clone();
+    db.write_with({
+        let hash = hash.clone();
+        let db = db.clone();
 
-            move |txn| -> Result<Ret, StorageError> {
-                let realpath: PathBuf;
-                let cachepath: PathBuf;
-                {
-                    let mut tree = txn.write_tree()?;
-                    let mut cache = txn.write_cache()?;
-                    let indexed = match cache.index_entry_at_pathid(pathid)? {
-                        Some(v) => v,
-                        None => return Ok(Ret::Abandon("not_indexed")),
-                    };
-                    if indexed.hash != hash {
-                        return Ok(Ret::Abandon("indexed_hash_mismatch"));
-                    }
-                    let mut blobs = txn.write_blobs()?;
-                    let mut history = txn.write_history()?;
-                    let mut dirty = txn.write_dirty()?;
-                    let marks = txn.read_marks()?;
-                    match cache.unrealize(
-                        &mut tree,
-                        &mut blobs,
-                        &mut history,
-                        &mut dirty,
-                        &marks,
-                        pathid,
-                    ) {
-                        Ok((s, d)) => {
-                            realpath = s;
-                            cachepath = d;
-                        }
-                        Err(StorageError::DatabaseOutdated(_)) => {
-                            return Ok(Ret::Abandon("file_version_mismatch"));
-                        }
-                        Err(StorageError::NoPeers) => {
-                            return Ok(Ret::Abandon("not_in_cache"));
-                        }
-                        Err(err) => return Err(err),
-                    }
+        move |txn| {
+            let realpath: PathBuf;
+            let cachepath: PathBuf;
+            {
+                let mut tree = txn.write_tree()?;
+                let mut cache = txn.write_cache()?;
+                let indexed = match cache.index_entry_at_pathid(pathid)? {
+                    Some(v) => v,
+                    None => return Ok(JobStatus::Abandoned("not_indexed")),
+                };
+                if indexed.hash != hash {
+                    return Ok(JobStatus::Abandoned("indexed_hash_mismatch"));
                 }
-                txn.commit()?;
-
-                Ok(Ret::Continue(realpath, cachepath))
+                let mut blobs = txn.write_blobs()?;
+                let mut history = txn.write_history()?;
+                let mut dirty = txn.write_dirty()?;
+                let marks = txn.read_marks()?;
+                match cache.unrealize(
+                    &mut tree,
+                    &mut blobs,
+                    &mut history,
+                    &mut dirty,
+                    &marks,
+                    pathid,
+                ) {
+                    Ok((s, d)) => {
+                        realpath = s;
+                        cachepath = d;
+                    }
+                    Err(StorageError::DatabaseOutdated(_)) => {
+                        return Ok(JobStatus::Abandoned("file_version_mismatch"));
+                    }
+                    Err(StorageError::NoPeers) => {
+                        return Ok(JobStatus::Abandoned("not_in_cache"));
+                    }
+                    Err(err) => return Err(err),
+                }
             }
-        })
-        .await?;
-    let (realpath, cachepath) = match ret {
-        Ret::Abandon(cause) => {
-            return Ok(JobStatus::Abandoned(cause));
+            txn.after_commit(move || {
+                // Database changes are ready. Make the fs change.
+                //
+                // This is done *after* updating the database because
+                // if the file is moved/deleted and the database is
+                // not updated it would look like the user deleted the
+                // file, which then might be propagated to other
+                // peers.
+
+                if let Err(err) = move_file_to_cache(&db, pathid, &hash, &realpath, &cachepath)
+                {
+                    log::warn!(
+                        "[{}] Failed to move file {realpath:?} to {cachepath:?} after unrealize: {err}",
+                        db.tag()
+                    )
+                }
+            });
+            txn.commit()?;
+
+            Ok(JobStatus::Done)
         }
-        Ret::Continue(s, d) => (s, d),
-    };
+    })
+    .await
+}
+
+/// This is the second step of unrealize: moving `realpath` to `cachepath`.
+fn move_file_to_cache(
+    db: &Arc<ArenaDatabase>,
+    pathid: PathId,
+    hash: &Hash,
+    realpath: &PathBuf,
+    cachepath: &PathBuf,
+) -> Result<(), StorageError> {
+    // We open a new write transaction to prevent other parts of the
+    // code from running - especially cache eviction. The check for
+    // existence is there to make sure the blob was not already
+    // evicted.
 
     let tag = db.tag();
+    let txn = db.begin_write()?;
+    let blobs = txn.read_blobs()?;
+    if blobs
+        .get_with_blobid(BlobId::from_pathid(pathid))?
+        .is_some_and(|b| b.version.matches_hash(hash))
+    {
+        log::debug!("[{tag}] Rename {realpath:?} to {cachepath:?}");
+        std::fs::rename(&realpath, cachepath)?;
+    } else {
+        log::debug!("[{tag}] Drop {realpath:?} instead of unrealize (blob was evicted from cache)");
+        std::fs::remove_file(&realpath)?;
+    }
+    log::info!("[{tag}] Unrealized pathid {pathid} {hash} from {realpath:?}",);
 
-    // Database changes are ready. Make the fs change.
-    //
-    // This is done *after* updating the database because if the
-    // file is moved/deleted and the database is not updated it
-    // would look like the user deleted the file, which then might
-    // be propagated to other peers.
-    //
-    // We open a new write transaction to prevent other parts of
-    // the code from running - especially cache eviction. The
-    // check for existence is there to make sure the blob was not
-    // already evicted.
-    db.write_with(move |txn| -> Result<(), StorageError> {
-        let blobs = txn.read_blobs()?;
-        if blobs
-            .get_with_blobid(BlobId::from_pathid(pathid))?
-            .is_some_and(|b| b.version.matches_hash(&hash))
-        {
-            log::debug!("[{tag}] Rename {realpath:?} to {cachepath:?}");
-            std::fs::rename(&realpath, cachepath)?;
-        } else {
-            log::debug!(
-                "[{tag}] Drop {realpath:?} instead of unrealize (blob was evicted from cache)"
-            );
-            std::fs::remove_file(&realpath)?;
-        }
-        log::info!("[{tag}] Unrealized pathid {pathid} {hash} from {realpath:?}",);
-
-        Ok(())
-    })
-    .await?;
-
-    Ok(JobStatus::Done)
+    Ok(())
 }
 
 /// Move a file from the cache to the filesystem.
