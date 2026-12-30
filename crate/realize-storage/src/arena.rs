@@ -1,9 +1,11 @@
-use crate::StorageError;
+use crate::arena::types::StorageJob;
 use crate::config::{self, HumanDuration};
+use crate::{DynJobProcessor, JobStatus, StorageError};
 use db::ArenaDatabase;
 use engine::Engine;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use tokio_util::sync::DropGuard;
 use tokio_util::task::TaskTracker;
@@ -49,6 +51,7 @@ impl ArenaStorage {
     pub(crate) async fn spawn(
         db: &Arc<ArenaDatabase>,
         watcher_config: &config::WatcherConfig,
+        job_processor: watch::Receiver<Option<Weak<dyn DynJobProcessor>>>,
     ) -> Result<Self, StorageError> {
         let db = Arc::clone(db);
         let shutdown = CancellationToken::new();
@@ -83,14 +86,39 @@ impl ArenaStorage {
         });
 
         let engine = Engine::new(Arc::clone(&db), job_retry_strategy);
+
         tasks.spawn({
-            let processor = processor::StorageJobProcessor::new(
-                Arc::clone(&db),
-                Arc::clone(&engine),
-                tasks.clone(),
-            );
+            let nextengine =
+                nextengine::NextEngine::new(&db, job_retry_strategy, move |db, jobid, job| {
+                    let db = Arc::clone(db);
+                    let mut job_processor = job_processor.clone();
+                    async move {
+                        match job {
+                            StorageJob::External(job) => loop {
+                                let proc = job_processor
+                                    .wait_for(|v| v.as_ref().is_some_and(|w| w.strong_count() > 0))
+                                    .await?
+                                    .as_ref()
+                                    .and_then(Weak::upgrade);
+                                if let Some(proc) = proc {
+                                    return proc.process(db.arena(), jobid, job).await;
+                                }
+                            },
+                            _ => processor::process_job(&db, job)
+                                .await
+                                .map(|r| r.map_err(|e| e.into()))
+                                .unwrap_or_else(|| Ok(JobStatus::Abandoned("not_supported"))),
+                        }
+                    }
+                });
             let shutdown = shutdown.clone();
-            async move { processor.process_jobs(shutdown).await }
+            let arena = db.arena();
+
+            async move {
+                if let Err(err) = nextengine.run(shutdown).await {
+                    log::error!("[{arena}] Engine died: {err}");
+                }
+            }
         });
 
         Ok(ArenaStorage {
@@ -182,7 +210,8 @@ mod tests {
         let db = db::ArenaDatabase::for_testing(arena, tempdir.path())?;
         assert_eq!(1, Arc::strong_count(&db));
 
-        let storage = ArenaStorage::spawn(&db, &WatcherConfig::default()).await?;
+        let (_tx, rx) = watch::channel(None);
+        let storage = ArenaStorage::spawn(&db, &WatcherConfig::default(), rx).await?;
         tokio::time::sleep(Duration::from_millis(500)).await;
         storage.shutdown();
 

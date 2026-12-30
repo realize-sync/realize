@@ -20,7 +20,11 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 
 type JobProcessor = Box<
-    dyn (Fn(Arc<ArenaDatabase>, StorageJob) -> BoxFuture<'static, Result<JobStatus, anyhow::Error>>)
+    dyn (Fn(
+            &Arc<ArenaDatabase>,
+            JobId,
+            StorageJob,
+        ) -> BoxFuture<'static, Result<JobStatus, anyhow::Error>>)
         + Sync
         + Send
         + 'static,
@@ -31,7 +35,7 @@ type JobProcessor = Box<
 //
 // It is meant to run continuously in the background while the
 // application is active.
-struct NextEngine {
+pub(crate) struct NextEngine {
     db: Arc<ArenaDatabase>,
     retry_strategy: Box<dyn (Fn(u32) -> Option<Duration>) + Sync + Send + 'static>,
     processor: JobProcessor,
@@ -43,19 +47,19 @@ impl NextEngine {
     /// `job_retry_strategy` returns the delay before the next attempt given the failure count,
     /// or `None` to abandon the job.
     /// `job_processor` executes a single [`StorageJob`] asynchronously.
-    fn new<F, Fut>(
+    pub(crate) fn new<F, Fut>(
         db: &Arc<ArenaDatabase>,
         job_retry_strategy: impl (Fn(u32) -> Option<Duration>) + Sync + Send + 'static,
         job_processor: F,
     ) -> Arc<NextEngine>
     where
-        F: Fn(Arc<ArenaDatabase>, StorageJob) -> Fut + Sync + Send + 'static,
+        F: Fn(&Arc<ArenaDatabase>, JobId, StorageJob) -> Fut + Sync + Send + 'static,
         Fut: Future<Output = Result<JobStatus, anyhow::Error>> + Send + 'static,
     {
         Arc::new(NextEngine {
             db: Arc::clone(db),
             retry_strategy: Box::new(job_retry_strategy),
-            processor: Box::new(move |db, job| Box::pin(job_processor(db, job))),
+            processor: Box::new(move |db, jobid, job| Box::pin(job_processor(db, jobid, job))),
         })
     }
 
@@ -151,7 +155,7 @@ impl NextEngine {
                         // considered unrecoverable as the database is
                         // likely in an unusable state, so we forward it
                         // here.
-                        log::error!("[{tag}] Handling of job #{jobid} for {pathid} failed: {err}");
+                        log::error!("[{tag}] Handling of job #{jobid} for {pathid:?} failed: {err}");
                         return Err(err);
                     }
                 }
@@ -162,10 +166,7 @@ impl NextEngine {
     /// Cancel a specific job, if it is running.
     fn cancel(&self, pathid: PathId, jobid: JobId, tracker: &mut JobTracker) {
         if tracker.cancel(pathid, jobid) {
-            log::debug!(
-                "[{}] Stop abandoned job #{jobid} for {pathid:?}",
-                self.db.tag()
-            );
+            log::debug!("[{}] Cancel job #{jobid} for {pathid:?}", self.db.tag());
         }
     }
 
@@ -245,7 +246,7 @@ impl NextEngine {
                     }
                     Some(backoff) => {
                         log::debug!(
-                            "[{tag}] Job #{jobid} for {pathid}, attempt #{} : wait until {backoff:?}",
+                            "[{tag}] Job #{jobid} for {pathid:?}, attempt #{} : wait until {backoff:?}",
                             failure_count + 1
                         );
                         time::sleep(backoff.duration_since(UnixTime::now())).await;
@@ -253,7 +254,7 @@ impl NextEngine {
                 }
             }
             log::trace!(
-                "[{tag}] Job #{jobid} for {pathid}, attempt #{}: run {job:?}",
+                "[{tag}] Job #{jobid} for {pathid:?}, attempt #{}: run {job:?}",
                 failure_count + 1,
             );
 
@@ -261,9 +262,8 @@ impl NextEngine {
             let result: Result<JobStatus, anyhow::Error> = AbortOnDropHandle::new(tokio::spawn({
                 let this = Arc::clone(self);
                 let job = job.clone();
-                let db = Arc::clone(&this.db);
                 async move {
-                    let fut = (this.processor)(db, job);
+                    let fut = (this.processor)(&this.db, jobid, job);
                     drop(this);
                     fut.await
                 }
@@ -273,14 +273,14 @@ impl NextEngine {
             .flatten();
             if matches!(&result, Ok(JobStatus::Done)) {
                 log::trace!(
-                    "[{tag}] Job #{jobid} for {pathid}, attempt #{} succeeded",
+                    "[{tag}] Job #{jobid} for {pathid:?}, attempt #{} succeeded",
                     failure_count + 1
                 );
                 mark_done(&self.db, pathid, jobid).await?;
                 return Ok(());
             }
             log::warn!(
-                "[{tag}] Job #{jobid} for {pathid}, attempt #{} failed: {:?}",
+                "[{tag}] Job #{jobid} for {pathid:?}, attempt #{} failed: {:?}",
                 failure_count + 1,
                 result
             );
@@ -289,7 +289,7 @@ impl NextEngine {
             backoff = (self.retry_strategy)(failure_count).map(|d| UnixTime::now().plus(d));
             if backoff.is_none() {
                 log::warn!(
-                    "[{tag}] Job #{jobid} for {pathid} abandoned after {failure_count} failures.",
+                    "[{tag}] Job #{jobid} for {pathid:?} abandoned after {failure_count} failures.",
                 );
             }
 
@@ -662,8 +662,10 @@ mod tests {
     async fn shutdown_when_idle() -> anyhow::Result<()> {
         let fixture = Fixture::setup()?;
 
-        let handle =
-            NextEngine::new(&fixture.db, never_retry, async |_, _| Ok(JobStatus::Done)).start();
+        let handle = NextEngine::new(&fixture.db, never_retry, |_, _, _| async {
+            Ok(JobStatus::Done)
+        })
+        .start();
         handle.stop().await?;
 
         Ok(())
@@ -678,7 +680,7 @@ mod tests {
         fixture.create_file(&path2)?;
 
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let handle = NextEngine::new(&fixture.db, never_retry, move |_, job| {
+        let handle = NextEngine::new(&fixture.db, never_retry, move |_, _, job| {
             let tx = tx.clone();
             async move {
                 let _ = tx.send(job);
@@ -713,7 +715,7 @@ mod tests {
     async fn processes_new_job_after_startup() -> anyhow::Result<()> {
         let fixture = Fixture::setup()?;
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let handle = NextEngine::new(&fixture.db, never_retry, move |_, job| {
+        let handle = NextEngine::new(&fixture.db, never_retry, move |_, _, job| {
             let tx = tx.clone();
             async move {
                 let _ = tx.send(job);
@@ -780,7 +782,7 @@ mod tests {
             {
                 let attempts = Arc::clone(&attempts);
                 let create_err = create_err.clone();
-                move |_, _| {
+                move |_, _, _| {
                     let attempts = Arc::clone(&attempts);
                     let create_err = create_err.clone();
                     async move {
@@ -823,7 +825,7 @@ mod tests {
             },
             {
                 let attempts = Arc::clone(&attempts);
-                move |_, _| {
+                move |_, _, _| {
                     let attempts = Arc::clone(&attempts);
                     async move {
                         attempts.fetch_add(1, Ordering::SeqCst);
@@ -863,7 +865,7 @@ mod tests {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let handle = NextEngine::new(&fixture.db, never_retry, {
             let seen = Arc::clone(&seen);
-            move |_, job| {
+            move |_, _, job| {
                 let seen = Arc::clone(&seen);
                 async move {
                     seen.lock().unwrap().push(job);
@@ -908,7 +910,7 @@ mod tests {
 
         let started = Instant::now();
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let handle = NextEngine::new(&fixture.db, never_retry, move |_, job| {
+        let handle = NextEngine::new(&fixture.db, never_retry, move |_, _, job| {
             let tx = tx.clone();
             async move {
                 let _ = tx.send((Instant::now(), job));
@@ -945,7 +947,7 @@ mod tests {
 
         let fail_first = Arc::new(AtomicBool::new(true));
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let engine = NextEngine::new(&fixture.db, always_retry, move |_, job| {
+        let engine = NextEngine::new(&fixture.db, always_retry, move |_, _, job| {
             let fail_first = Arc::clone(&fail_first);
             let tx = tx.clone();
             async move {
@@ -1013,7 +1015,7 @@ mod tests {
         let (started_tx, mut started_rx) = mpsc::unbounded_channel();
         let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel();
         let dropped_tx = Arc::new(Mutex::new(Some(dropped_tx)));
-        let handle = NextEngine::new(&fixture.db, never_retry, move |_, _| {
+        let handle = NextEngine::new(&fixture.db, never_retry, move |_, _, _| {
             let started_tx = started_tx.clone();
             let dropped_tx = Arc::clone(&dropped_tx);
             async move {
@@ -1043,7 +1045,7 @@ mod tests {
         let pathid = fixture.create_file(&path)?;
 
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let handle = NextEngine::new(&fixture.db, always_retry, move |_, job| {
+        let handle = NextEngine::new(&fixture.db, always_retry, move |_, _, job| {
             let tx = tx.clone();
             async move {
                 let _ = tx.send(job.clone());
@@ -1092,7 +1094,7 @@ mod tests {
         let pathid = fixture.create_file(&path)?;
 
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let handle = NextEngine::new(&fixture.db, never_retry, move |_, job| {
+        let handle = NextEngine::new(&fixture.db, never_retry, move |_, _, job| {
             let tx = tx.clone();
             async move {
                 let _ = tx.send(job);
@@ -1134,7 +1136,7 @@ mod tests {
         let engine = NextEngine::new(&fixture.db, always_retry, {
             let attempts = Arc::clone(&attempts);
             let v1_release = Arc::clone(&v1_release);
-            move |_, _| {
+            move |_, _, _| {
                 let attempts = Arc::clone(&attempts);
                 let v1_started_tx = v1_started_tx.clone();
                 let v1_release = Arc::clone(&v1_release);
@@ -1224,7 +1226,7 @@ mod tests {
 
         let engine = NextEngine::new(&fixture.db, always_retry, {
             let deleted_path = deleted_path.clone();
-            move |_, job| {
+            move |_, _, job| {
                 let deleted_path = deleted_path.clone();
                 let deleted_tx = deleted_tx.clone();
                 let fail_deleted = Arc::clone(&fail_deleted);
@@ -1300,7 +1302,7 @@ mod tests {
 
         let handle = NextEngine::new(&fixture.db, never_retry, {
             let panic_path = panic_path.clone();
-            move |_, job| {
+            move |_, _, job| {
                 let panic_path = panic_path.clone();
                 async move {
                     match &job {
@@ -1364,7 +1366,7 @@ mod tests {
             },
             {
                 let attempts = Arc::clone(&attempts);
-                move |_, _| {
+                move |_, _, _| {
                     let attempts = Arc::clone(&attempts);
                     async move {
                         let n = attempts.fetch_add(1, Ordering::SeqCst) + 1;
@@ -1396,7 +1398,7 @@ mod tests {
         let (tx, rx) = mpsc::channel(16);
         let fail_first = Arc::new(AtomicBool::new(true));
         let (started_tx, mut started_rx) = mpsc::unbounded_channel();
-        let engine = NextEngine::new(&fixture.db, always_retry, move |_, job| {
+        let engine = NextEngine::new(&fixture.db, always_retry, move |_, _, job| {
             let fail_first = Arc::clone(&fail_first);
             let started_tx = started_tx.clone();
             async move {

@@ -6,11 +6,12 @@ use arena::engine::Engine;
 use arena::{ArenaStorage, reader, rsync};
 use config::StorageConfig;
 use futures::Stream;
+use futures::future::BoxFuture;
 use global::db::GlobalDatabase;
 use realize_types::{self, Arena, ByteRange, Delta, Path, Peer, Signature};
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, RwLock, Weak};
 use tokio::io::{AsyncRead, AsyncSeek};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
@@ -49,6 +50,53 @@ pub trait JobProcessor: Sync + Send + 'static {
     ) -> impl Future<Output = Result<JobStatus, anyhow::Error>> + Send;
 }
 
+/// Type-erased processor for external jobs.
+pub(crate) trait DynJobProcessor: Sync + Send + 'static {
+    fn process(
+        &self,
+        arena: Arena,
+        job_id: JobId,
+        job: Job,
+    ) -> BoxFuture<'_, Result<JobStatus, anyhow::Error>>;
+}
+
+impl<P: JobProcessor> DynJobProcessor for P {
+    fn process(
+        &self,
+        arena: Arena,
+        job_id: JobId,
+        job: Job,
+    ) -> BoxFuture<'_, Result<JobStatus, anyhow::Error>> {
+        Box::pin(JobProcessor::process(self, arena, job_id, job))
+    }
+}
+
+/// Guard that keeps a registered job processor active in [`Storage`].
+///
+/// Dropping this guard unregisters the job processor.
+#[must_use = "the job processor is unregistered when this guard is dropped"]
+pub struct JobProcessorGuard {
+    processor: Arc<dyn DynJobProcessor>,
+    tx: watch::Sender<Option<Weak<dyn DynJobProcessor>>>,
+}
+
+impl Drop for JobProcessorGuard {
+    fn drop(&mut self) {
+        let ptr = Arc::as_ptr(&self.processor);
+        self.tx.send_if_modified(|current| {
+            if current
+                .as_ref()
+                .is_some_and(|w| std::ptr::addr_eq(w.as_ptr(), ptr))
+            {
+                *current = None;
+                true
+            } else {
+                false
+            }
+        });
+    }
+}
+
 /// Local storage, including the real store and an unreal cache.
 pub struct Storage {
     cache: Arc<Filesystem>,
@@ -56,6 +104,8 @@ pub struct Storage {
     watcher_config: WatcherConfig,
     arena_set_watch_tx: watch::Sender<BTreeSet<Arena>>,
     _arena_set_watch_rx: watch::Receiver<BTreeSet<Arena>>,
+    job_processor_watch_tx: watch::Sender<Option<Weak<dyn DynJobProcessor>>>,
+    _job_processor_watch_rx: watch::Receiver<Option<Weak<dyn DynJobProcessor>>>,
 }
 
 impl Storage {
@@ -67,6 +117,7 @@ impl Storage {
             .with_context(|| format!("global database {:?}", config.cache.db))?;
         let cache = Filesystem::with_db(globaldb).await?;
         let (arena_set_watch_tx, arena_set_watch_rx) = watch::channel(cache.arenas().collect());
+        let (job_processor_watch_tx, job_processor_watch_rx) = watch::channel(None);
         for arena in cache.arenas() {
             if let Some(db) = cache.arena_db(arena) {
                 log::debug!(
@@ -76,7 +127,7 @@ impl Storage {
                 );
                 arena_storage.insert(
                     arena,
-                    ArenaStorage::spawn(&&db, &config.watcher)
+                    ArenaStorage::spawn(&&db, &config.watcher, job_processor_watch_tx.subscribe())
                         .await
                         .with_context(|| format!("in arena {arena}"))?,
                 );
@@ -89,6 +140,8 @@ impl Storage {
             arena_storage: Arc::new(RwLock::new(arena_storage)),
             arena_set_watch_tx,
             _arena_set_watch_rx: arena_set_watch_rx,
+            job_processor_watch_tx,
+            _job_processor_watch_rx: job_processor_watch_rx,
         }))
     }
 
@@ -101,7 +154,12 @@ impl Storage {
         let db = self.cache.add_arena(arena, datadir).await?;
         // TODO: deal with the situation where db is created but
         // ArenaStorage::with_db fails.
-        let storage = ArenaStorage::spawn(&&db, &self.watcher_config).await?;
+        let storage = ArenaStorage::spawn(
+            &&db,
+            &self.watcher_config,
+            self.job_processor_watch_tx.subscribe(),
+        )
+        .await?;
         let mut lock = self.arena_storage.write().unwrap();
         lock.insert(arena, storage);
         let _ = self
@@ -175,6 +233,26 @@ impl Storage {
         progress: Option<Progress>,
     ) -> Result<JoinHandle<anyhow::Result<()>>, StorageError> {
         arena::notifier::subscribe(self.arena_db(arena)?, tx, progress).await
+    }
+
+    /// Register a processor for external jobs.
+    ///
+    /// The processor remains registered until the returned [`JobProcessorGuard`]
+    /// is dropped or replaced by another call to [`Storage::set_job_processor`].
+    pub fn set_job_processor<P: JobProcessor>(
+        &self,
+        processor: P,
+    ) -> Result<JobProcessorGuard, StorageError> {
+        let processor: Arc<dyn DynJobProcessor> = Arc::new(processor);
+        let weak = Arc::downgrade(&processor);
+        self.job_processor_watch_tx
+            .send(Some(weak))
+            .map_err(|_| StorageError::Unavailable)?;
+
+        Ok(JobProcessorGuard {
+            processor,
+            tx: self.job_processor_watch_tx.clone(),
+        })
     }
 
     /// Take into account notification from a remote peer.
@@ -385,6 +463,7 @@ mod tests {
         TempDir,
         prelude::{PathChild, PathCreateDir},
     };
+    use futures::future;
 
     use super::*;
 
@@ -408,6 +487,33 @@ mod tests {
                 arena,
                 storage,
             })
+        }
+    }
+
+    /// A JobProcessor that always returns the same result.
+    struct FakeJobProcessor {
+        /// Keep a copy of Storage to create an arc_cycle.
+        _storage: Arc<Storage>,
+        status: JobStatus,
+    }
+
+    impl FakeJobProcessor {
+        fn new(storage: &Arc<Storage>, status: JobStatus) -> Self {
+            Self {
+                _storage: Arc::clone(storage),
+                status,
+            }
+        }
+    }
+
+    impl JobProcessor for FakeJobProcessor {
+        fn process(
+            &self,
+            _arena: Arena,
+            _job_id: JobId,
+            _job: Job,
+        ) -> impl Future<Output = Result<JobStatus, anyhow::Error>> + Send {
+            future::ready(Ok(self.status.clone()))
         }
     }
 
@@ -463,6 +569,75 @@ mod tests {
         watch.changed().await.unwrap();
         assert_eq!(BTreeSet::from([fixture.arena]), *watch.borrow());
         assert_eq!(BTreeSet::from([fixture.arena]), fixture.storage.arenas());
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn set_job_processor_avoids_arc_cycle() -> anyhow::Result<()> {
+        let fixture = Fixture::setup().await?;
+        let mut watch = fixture.storage.job_processor_watch_tx.subscribe();
+        assert!(watch.borrow_and_update().is_none());
+        assert_eq!(1, Arc::strong_count(&fixture.storage));
+
+        let job = Job::Download(Path::parse("foo")?, realize_types::Hash([1u8; 32]));
+
+        // Register a processor that captures Arc<Storage>.
+        let guard1 = fixture.storage.set_job_processor(FakeJobProcessor::new(
+            &fixture.storage,
+            JobStatus::Abandoned("first"),
+        ))?;
+        assert_eq!(2, Arc::strong_count(&fixture.storage));
+
+        watch.changed().await?;
+        let processor1 = watch
+            .borrow()
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .expect("processor1 should be registered");
+        assert_eq!(
+            JobStatus::Abandoned("first"),
+            processor1
+                .process(fixture.arena, JobId(1), job.clone())
+                .await?
+        );
+        drop(processor1);
+
+        // Replacing with a second processor updates the watch channel.
+        let guard2 = fixture
+            .storage
+            .set_job_processor(FakeJobProcessor::new(&fixture.storage, JobStatus::Done))?;
+        assert_eq!(3, Arc::strong_count(&fixture.storage));
+
+        watch.changed().await?;
+
+        // Dropping the superseded guard releases its captured Arc<Storage>
+        // without unregistering the newer processor.
+        drop(guard1);
+        assert_eq!(2, Arc::strong_count(&fixture.storage));
+        assert!(!watch.has_changed()?);
+        let processor2 = watch
+            .borrow()
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .expect("processor2 should remain registered");
+        assert_eq!(
+            JobStatus::Done,
+            processor2.process(fixture.arena, JobId(2), job).await?
+        );
+        drop(processor2);
+
+        // Dropping the active guard unregisters the processor and breaks any
+        // potential Arc cycle with Storage.
+        drop(guard2);
+        watch.changed().await?;
+        assert!(watch.borrow().is_none());
+        assert_eq!(1, Arc::strong_count(&fixture.storage));
+
+        let weak_storage = Arc::downgrade(&fixture.storage);
+        drop(watch);
+        drop(fixture);
+        assert!(weak_storage.upgrade().is_none());
 
         Ok(())
     }

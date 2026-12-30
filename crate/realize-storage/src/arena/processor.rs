@@ -1,74 +1,15 @@
 use super::db::ArenaDatabase;
-use super::engine::Engine;
 use super::types::{LruQueueId, StorageJob};
 use crate::arena::blob::{BlobExt, BlobReadOperations};
 use crate::arena::cache::CacheReadOperations;
 use crate::arena::tree::TreeExt;
 use crate::arena::types::BlobId;
 use crate::types::PathId;
-use crate::{JobId, JobStatus, StorageError, Version};
+use crate::{JobStatus, StorageError, Version};
 use realize_types::Hash;
 use std::fs::File;
 use std::path::PathBuf;
 use std::sync::Arc;
-use tokio_stream::StreamExt;
-use tokio_util::sync::CancellationToken;
-use tokio_util::task::TaskTracker;
-
-pub(crate) struct StorageJobProcessor {
-    db: Arc<ArenaDatabase>,
-    engine: Arc<Engine>,
-    tasks: TaskTracker,
-}
-
-impl StorageJobProcessor {
-    pub(crate) fn new(
-        db: Arc<ArenaDatabase>,
-        engine: Arc<Engine>,
-        tasks: TaskTracker,
-    ) -> Arc<Self> {
-        Arc::new(Self { db, engine, tasks })
-    }
-
-    pub(crate) async fn process_jobs(self: &Arc<Self>, shutdown: CancellationToken) {
-        let mut stream = self.engine.job_stream();
-        let tag = self.db.tag();
-        while let Some((job_id, job)) = tokio::select!(
-            _ = shutdown.cancelled() => {
-                log::debug!("[{tag}] Job processor shutdown");
-                return
-            }
-            ret = stream.next() => ret
-        ) {
-            if let Err(err) = self.process_and_report(job_id, job).await {
-                log::debug!("[{tag}] Job #{job_id} Failed to report result: {err}",)
-            }
-        }
-    }
-
-    async fn process_and_report(
-        self: &Arc<Self>,
-        job_id: JobId,
-        job: StorageJob,
-    ) -> anyhow::Result<()> {
-        let this = Arc::clone(self);
-        self.tasks
-            .spawn(async move {
-                if !matches!(job, StorageJob::External(_)) {
-                    log::info!("[{}] Job #{job_id} Starting {job:?}", this.db.tag());
-                }
-                if let Some(status) = process_job(&this.db, job).await {
-                    this.engine
-                        .job_finished(job_id, status.map_err(|e| e.into()))
-                        .await?;
-                }
-                Ok::<(), anyhow::Error>(())
-            })
-            .await??;
-
-        Ok(())
-    }
-}
 
 pub(crate) async fn process_job(
     db: &Arc<ArenaDatabase>,
