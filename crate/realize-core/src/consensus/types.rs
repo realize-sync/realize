@@ -1,27 +1,44 @@
-use realize_storage::{Job, JobId, JobStatus};
+use realize_storage::{JobId, JobStatus};
 use realize_types::Arena;
-use std::sync::Arc;
 
 /// Notifications broadcast by [Transfer].
+///
+/// When a job is picked up, it is immediately reported as `Pending`
+/// and remains in that state while waiting to be processed.
+///
+/// If a pending job is dropped, such as when change to the database
+/// made the job unnecessary, the previously pending job is reported
+/// as `Idle`.
+///
+/// Start state is `Pending`. End states are `Stop` and `Idle`.
+///
+/// Valid state transitions:
+/// - `Pending` -> `Idle`
+/// - `Pending` -> `Start`
+/// - `Start` -> `Stop`
+/// - `Start` -> `Stop`
+/// - `Stop` -> `Pending`
+///
+/// UpdateAction` and `UpdateByteCount` aren't really state
+/// transitions. They're only sent while in `Start` state, so may
+/// appear any time between `Start` and `Stop`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum TransferNotification {
-    /// Report a new job, in state [JobProgress::Pending].
-    New {
-        arena: Arena,
-        job_id: JobId,
-        job: Arc<Job>,
-    },
+    /// Report a new job, in `Pending` state.
+    Pending { arena: Arena, job_id: JobId },
 
-    /// Start processing a pending job, which enters state
-    /// [JobProgress::Running].
+    /// Report a new job, in `Idle` state.
+    Idle { arena: Arena, job_id: JobId },
+
+    /// Start processing a pending job.
     Start { arena: Arena, job_id: JobId },
 
-    /// Stop processing the job. [JobProgress] specifies the new job
-    /// status, which might be a final status..
+    /// Stop processing the job. [JobStatus] specifies the new status
+    /// of the job.
     Stop {
         arena: Arena,
         job_id: JobId,
-        progress: JobProgress,
+        progress: JobStatus,
     },
 
     /// Report a specific action taken by the job.
@@ -65,7 +82,8 @@ impl TransferNotification {
 
     pub fn arena(&self) -> Arena {
         match self {
-            TransferNotification::New { arena, .. } => *arena,
+            TransferNotification::Pending { arena, .. } => *arena,
+            TransferNotification::Idle { arena, .. } => *arena,
             TransferNotification::Start { arena, .. } => *arena,
             TransferNotification::Stop { arena, .. } => *arena,
             TransferNotification::UpdateByteCount { arena, .. } => *arena,
@@ -74,64 +92,12 @@ impl TransferNotification {
     }
     pub fn job_id(&self) -> JobId {
         match self {
-            TransferNotification::New { job_id, .. } => *job_id,
+            TransferNotification::Pending { job_id, .. } => *job_id,
+            TransferNotification::Idle { job_id, .. } => *job_id,
             TransferNotification::Start { job_id, .. } => *job_id,
             TransferNotification::Stop { job_id, .. } => *job_id,
             TransferNotification::UpdateByteCount { job_id, .. } => *job_id,
             TransferNotification::UpdateAction { job_id, .. } => *job_id,
-        }
-    }
-}
-
-/// Job progress reported by [TransferNotification]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum JobProgress {
-    /// The job has been created, but not yet started.
-    Pending,
-
-    /// The job is running.
-    Running,
-
-    /// The job was completed successfully.
-    Done,
-
-    /// The job was abandoned, likely because it is outdated.
-    Abandoned,
-
-    /// The job was cancelled by a call to [Transfer::shutdown].
-    Cancelled,
-
-    /// Peers the job needed to connect to were offline.
-    NoPeers,
-
-    /// The job failed. It may be retried.
-    ///
-    /// The string is an error description.
-    Failed(String),
-}
-
-impl JobProgress {
-    /// Return true if this is a final progress.
-    pub fn is_final(&self) -> bool {
-        match self {
-            JobProgress::Pending => false,
-            JobProgress::Running => false,
-            JobProgress::Done => true,
-            JobProgress::Abandoned => true,
-            JobProgress::Cancelled => true,
-            JobProgress::NoPeers => false,
-            JobProgress::Failed(_) => false,
-        }
-    }
-}
-
-impl From<&JobStatus> for JobProgress {
-    fn from(status: &JobStatus) -> Self {
-        match status {
-            JobStatus::Done => JobProgress::Done,
-            JobStatus::Abandoned(_) => JobProgress::Abandoned,
-            JobStatus::Cancelled => JobProgress::Cancelled,
-            JobStatus::NoPeers => JobProgress::NoPeers,
         }
     }
 }

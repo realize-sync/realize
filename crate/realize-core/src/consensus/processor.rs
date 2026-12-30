@@ -2,13 +2,13 @@
 
 use crate::consensus::jobs::{self, JobError};
 use crate::consensus::progress::TxByteCountProgress;
-use crate::consensus::types::{JobProgress, TransferNotification};
+use crate::consensus::types::TransferNotification;
 use crate::rpc::{Household, HouseholdOperationError, PeerStatus};
 use realize_storage::{Job, JobId, JobProcessor, JobStatus, Storage, StorageError};
 use realize_types::Arena;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{Semaphore, broadcast, watch};
+use tokio::sync::{Semaphore, SemaphorePermit, broadcast, watch};
 use tokio_util::sync::CancellationToken;
 
 /// Execute jobs on the given [`Household`].
@@ -198,51 +198,40 @@ impl<C: GetPeerStatus> InnerProcessor<C> {
         let mut enabled_rx = self.enabled_tx.subscribe();
         let mut should_wait_for_new_peer = None;
         loop {
+            let _ = self
+                .notif_tx
+                .send(TransferNotification::Pending { arena, job_id });
+            let idle_notification = scopeguard::guard((), {
+                // Send an idle notification if this pending job is
+                // abandoned, including if the current task is aborted.
+                let tx = self.notif_tx.clone();
+                move |()| {
+                    let _ = tx.send(TransferNotification::Idle { arena, job_id });
+                }
+            });
+
             if let Some(wait_for_new_peer) = should_wait_for_new_peer.take() {
                 log::trace!("[{arena}] Job #{job_id} waiting for new peers.");
                 wait_for_new_peer.await;
                 log::trace!("[{arena}] Job #{job_id} new peer available. Retrying.");
             }
 
-            enabled_rx.wait_for(|token| token.is_some()).await?;
+            let (_permit, parent_token, shutdown) =
+                self.acquire_permit(arena, job_id, &mut enabled_rx).await?;
 
-            log::trace!("[{arena}] Job #{job_id} wait for permit.");
-            let _permit = tokio::select!(
-                biased; // avoids acquiring just when processing is disabled
-
-                _ = enabled_rx.wait_for(|token| token.is_none()) => {
-                    log::trace!("[{arena}] Job #{job_id}: Processing disabled");
-                    continue;
-                }
-                result = self.limiter.acquire() => {
-                    log::trace!("[{arena}] Job #{job_id} got permit; starting.");
-
-                    result?
-                }
-            );
-
-            let Some(parent_token) = enabled_rx.borrow_and_update().clone() else {
-                log::trace!("[{arena}] Job #{job_id}: Processing disabled");
-                continue;
-            };
-            let shutdown = parent_token.child_token();
-            if shutdown.is_cancelled() {
-                log::trace!("[{arena}] Job #{job_id}: Processing disabled");
-                continue;
-            }
-
+            // Cancel idle notification. Send start and schedule a
+            // stop notification.
+            scopeguard::ScopeGuard::into_inner(idle_notification);
             let _ = self
                 .notif_tx
                 .send(TransferNotification::Start { arena, job_id });
             let mut stop_notification = scopeguard::guard(None, {
-                // Send a stop notification even if the current task
-                // is aborted.
                 let tx = self.notif_tx.clone();
                 move |progress| {
                     let _ = tx.send(TransferNotification::Stop {
                         arena,
                         job_id,
-                        progress: progress.unwrap_or(JobProgress::Cancelled),
+                        progress: progress.unwrap_or(JobStatus::Cancelled),
                     });
                 }
             });
@@ -276,22 +265,23 @@ impl<C: GetPeerStatus> InnerProcessor<C> {
                     // This counts, as that peer may not have been
                     // taken into account when the connection was
                     // made.
-                    (*stop_notification) = Some(JobProgress::NoPeers);
+                    (*stop_notification) = Some(JobStatus::NoPeers);
                     should_wait_for_new_peer = Some(wait_for_new_peer(peer_status));
                 }
 
                 Err(JobError::Storage(StorageError::InvalidBlobState)) => {
-                    (*stop_notification) = Some(JobProgress::Abandoned);
+                    let status = JobStatus::Abandoned("invalid_blob_state");
+                    (*stop_notification) = Some(status.clone());
 
-                    return Ok(JobStatus::Abandoned("invalid_blob_state"));
+                    return Ok(status);
                 }
                 Err(err) => {
-                    (*stop_notification) = Some(JobProgress::Failed(err.to_string()));
+                    (*stop_notification) = Some(JobStatus::Failed);
 
                     return Err(err.into());
                 }
                 Ok(status) => {
-                    (*stop_notification) = Some(JobProgress::from(&status));
+                    (*stop_notification) = Some(status.clone());
 
                     return Ok(status);
                 }
@@ -299,6 +289,45 @@ impl<C: GetPeerStatus> InnerProcessor<C> {
 
             // exiting this scope releases the permit, sends the
             // stop notification, cancels shutdown.
+        }
+    }
+
+    /// Wait until processing is enabled and a semaphore permit is acquired.
+    async fn acquire_permit(
+        &self,
+        arena: Arena,
+        job_id: JobId,
+        enabled_rx: &mut watch::Receiver<Option<CancellationToken>>,
+    ) -> Result<(SemaphorePermit<'_>, CancellationToken, CancellationToken), anyhow::Error> {
+        loop {
+            enabled_rx.wait_for(|token| token.is_some()).await?;
+
+            log::trace!("[{arena}] Job #{job_id} wait for permit.");
+            let permit = tokio::select!(
+                biased; // avoids acquiring just when processing is disabled
+
+                _ = enabled_rx.wait_for(|token| token.is_none()) => {
+                    log::trace!("[{arena}] Job #{job_id}: Processing disabled");
+                    continue;
+                }
+                result = self.limiter.acquire() => {
+                    log::trace!("[{arena}] Job #{job_id} got permit; starting.");
+
+                    result?
+                }
+            );
+
+            let Some(parent_token) = enabled_rx.borrow_and_update().clone() else {
+                log::trace!("[{arena}] Job #{job_id}: Processing disabled");
+                continue;
+            };
+            let shutdown = parent_token.child_token();
+            if shutdown.is_cancelled() {
+                log::trace!("[{arena}] Job #{job_id}: Processing disabled");
+                continue;
+            }
+
+            return Ok((permit, parent_token, shutdown));
         }
     }
 }
@@ -330,6 +359,7 @@ mod tests {
     use crate::consensus::progress::ByteCountProgress;
     use crate::consensus::types::JobAction;
     use realize_types::Peer;
+    use std::collections::HashMap;
     use std::future;
     use std::io;
     use std::sync::Mutex;
@@ -338,6 +368,75 @@ mod tests {
     use tokio::sync::{Barrier, Notify, mpsc, oneshot};
     use tokio::task;
     use tokio::time;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum JobNotifState {
+        Pending,
+        Running,
+        Stopped,
+        Idle,
+    }
+
+    /// Assert that every job's notification sequence follows the valid state
+    /// transitions:
+    /// - starts with `Pending`
+    /// - `Pending -> Start -> Stop`
+    /// - `Pending -> Start -> Stop -> Pending -> ...`
+    /// - `Pending -> Idle`
+    /// - ends in either `Stop` or `Idle`
+    fn assert_valid_transitions(
+        notifications: &[TransferNotification],
+        expected_jobs: &[(Arena, JobId)],
+    ) -> anyhow::Result<()> {
+        let mut states: HashMap<(Arena, JobId), JobNotifState> = HashMap::new();
+        for notif in notifications {
+            let key = notif.global_job_id();
+            let prev = states.get(&key).copied();
+            let next = match (prev, notif) {
+                (None, TransferNotification::Pending { .. }) => JobNotifState::Pending,
+                (Some(JobNotifState::Stopped), TransferNotification::Pending { .. }) => {
+                    JobNotifState::Pending
+                }
+                (Some(JobNotifState::Pending), TransferNotification::Start { .. }) => {
+                    JobNotifState::Running
+                }
+                (Some(JobNotifState::Pending), TransferNotification::Idle { .. }) => {
+                    JobNotifState::Idle
+                }
+                (Some(JobNotifState::Running), TransferNotification::UpdateAction { .. })
+                | (Some(JobNotifState::Running), TransferNotification::UpdateByteCount { .. }) => {
+                    JobNotifState::Running
+                }
+                (Some(JobNotifState::Running), TransferNotification::Stop { .. }) => {
+                    JobNotifState::Stopped
+                }
+                _ => {
+                    anyhow::bail!("invalid transition for {key:?}: state {prev:?} -> {notif:?}");
+                }
+            };
+            states.insert(key, next);
+        }
+
+        for key in expected_jobs {
+            let final_state = states.get(key).copied();
+            anyhow::ensure!(
+                matches!(
+                    final_state,
+                    Some(JobNotifState::Stopped | JobNotifState::Idle)
+                ),
+                "expected job {key:?} to end in Stopped or Idle, got {final_state:?}"
+            );
+        }
+
+        for (key, state) in states {
+            anyhow::ensure!(
+                matches!(state, JobNotifState::Stopped | JobNotifState::Idle),
+                "job {key:?} ended in non-terminal state {state:?}"
+            );
+        }
+
+        Ok(())
+    }
 
     #[derive(Clone)]
     struct FakePeerStatus {
@@ -447,6 +546,10 @@ mod tests {
 
         assert_eq!(JobStatus::Done, status);
         assert_eq!(
+            TransferNotification::Pending { arena, job_id },
+            fixture.next_notif().await?
+        );
+        assert_eq!(
             TransferNotification::Start { arena, job_id },
             fixture.next_notif().await?
         );
@@ -454,7 +557,7 @@ mod tests {
             TransferNotification::Stop {
                 arena,
                 job_id,
-                progress: JobProgress::Done,
+                progress: JobStatus::Done,
             },
             fixture.next_notif().await?
         );
@@ -478,6 +581,10 @@ mod tests {
 
         assert_eq!(JobStatus::Abandoned("outdated"), status);
         assert_eq!(
+            TransferNotification::Pending { arena, job_id },
+            fixture.next_notif().await?
+        );
+        assert_eq!(
             TransferNotification::Start { arena, job_id },
             fixture.next_notif().await?
         );
@@ -485,7 +592,7 @@ mod tests {
             TransferNotification::Stop {
                 arena,
                 job_id,
-                progress: JobProgress::Abandoned,
+                progress: JobStatus::Abandoned("outdated"),
             },
             fixture.next_notif().await?
         );
@@ -509,6 +616,10 @@ mod tests {
 
         assert_eq!(JobStatus::Abandoned("invalid_blob_state"), status);
         assert_eq!(
+            TransferNotification::Pending { arena, job_id },
+            fixture.next_notif().await?
+        );
+        assert_eq!(
             TransferNotification::Start { arena, job_id },
             fixture.next_notif().await?
         );
@@ -516,7 +627,7 @@ mod tests {
             TransferNotification::Stop {
                 arena,
                 job_id,
-                progress: JobProgress::Abandoned,
+                progress: JobStatus::Abandoned("invalid_blob_state"),
             },
             fixture.next_notif().await?
         );
@@ -553,6 +664,10 @@ mod tests {
             assert!(err.downcast_ref::<JobError>().is_some());
 
             assert_eq!(
+                TransferNotification::Pending { arena, job_id },
+                fixture.next_notif().await?
+            );
+            assert_eq!(
                 TransferNotification::Start { arena, job_id },
                 fixture.next_notif().await?
             );
@@ -560,7 +675,7 @@ mod tests {
                 TransferNotification::Stop {
                     arena,
                     job_id,
-                    progress: JobProgress::Failed(expected_msg),
+                    progress: JobStatus::Failed,
                 },
                 fixture.next_notif().await?
             );
@@ -589,6 +704,10 @@ mod tests {
             .await?;
 
         assert_eq!(JobStatus::Done, status);
+        assert_eq!(
+            TransferNotification::Pending { arena, job_id },
+            fixture.next_notif().await?
+        );
         assert_eq!(
             TransferNotification::Start { arena, job_id },
             fixture.next_notif().await?
@@ -640,7 +759,7 @@ mod tests {
             TransferNotification::Stop {
                 arena,
                 job_id,
-                progress: JobProgress::Done,
+                progress: JobStatus::Done,
             },
             fixture.next_notif().await?
         );
@@ -704,6 +823,10 @@ mod tests {
         });
 
         assert_eq!(
+            TransferNotification::Pending { arena, job_id },
+            fixture.next_notif().await?
+        );
+        assert_eq!(
             TransferNotification::Start { arena, job_id },
             fixture.next_notif().await?
         );
@@ -711,12 +834,16 @@ mod tests {
             TransferNotification::Stop {
                 arena,
                 job_id,
-                progress: JobProgress::NoPeers,
+                progress: JobStatus::NoPeers,
             },
             fixture.next_notif().await?
         );
+        assert_eq!(
+            TransferNotification::Pending { arena, job_id },
+            fixture.next_notif().await?
+        );
 
-        // Must stay waiting until a new peer connects.
+        // Must stay waiting in Pending until a new peer connects.
         fixture.assert_no_notif().await?;
         assert_eq!(1, attempts.load(Ordering::SeqCst));
         assert!(!handle.is_finished());
@@ -731,7 +858,7 @@ mod tests {
             TransferNotification::Stop {
                 arena,
                 job_id,
-                progress: JobProgress::Done,
+                progress: JobStatus::Done,
             },
             fixture.next_notif().await?
         );
@@ -771,6 +898,10 @@ mod tests {
         });
 
         assert_eq!(
+            TransferNotification::Pending { arena, job_id },
+            fixture.next_notif().await?
+        );
+        assert_eq!(
             TransferNotification::Start { arena, job_id },
             fixture.next_notif().await?
         );
@@ -778,8 +909,12 @@ mod tests {
             TransferNotification::Stop {
                 arena,
                 job_id,
-                progress: JobProgress::NoPeers,
+                progress: JobStatus::NoPeers,
             },
+            fixture.next_notif().await?
+        );
+        assert_eq!(
+            TransferNotification::Pending { arena, job_id },
             fixture.next_notif().await?
         );
 
@@ -798,7 +933,7 @@ mod tests {
             TransferNotification::Stop {
                 arena,
                 job_id,
-                progress: JobProgress::Done,
+                progress: JobStatus::Done,
             },
             fixture.next_notif().await?
         );
@@ -851,6 +986,10 @@ mod tests {
         proceed.notify_one();
 
         assert_eq!(
+            TransferNotification::Pending { arena, job_id },
+            fixture.next_notif().await?
+        );
+        assert_eq!(
             TransferNotification::Start { arena, job_id },
             fixture.next_notif().await?
         );
@@ -858,11 +997,15 @@ mod tests {
             TransferNotification::Stop {
                 arena,
                 job_id,
-                progress: JobProgress::NoPeers,
+                progress: JobStatus::NoPeers,
             },
             fixture.next_notif().await?
         );
         assert_eq!(
+            TransferNotification::Pending { arena, job_id },
+            fixture.next_notif().await?
+        );
+        assert_eq!(
             TransferNotification::Start { arena, job_id },
             fixture.next_notif().await?
         );
@@ -870,7 +1013,7 @@ mod tests {
             TransferNotification::Stop {
                 arena,
                 job_id,
-                progress: JobProgress::Done,
+                progress: JobStatus::Done,
             },
             fixture.next_notif().await?
         );
@@ -915,6 +1058,10 @@ mod tests {
 
         for _ in 0..4 {
             assert_eq!(
+                TransferNotification::Pending { arena, job_id },
+                fixture.next_notif().await?
+            );
+            assert_eq!(
                 TransferNotification::Start { arena, job_id },
                 fixture.next_notif().await?
             );
@@ -922,13 +1069,17 @@ mod tests {
                 TransferNotification::Stop {
                     arena,
                     job_id,
-                    progress: JobProgress::NoPeers,
+                    progress: JobStatus::NoPeers,
                 },
                 fixture.next_notif().await?
             );
             fixture.peer_status.connect(Fixture::peer_a());
         }
 
+        assert_eq!(
+            TransferNotification::Pending { arena, job_id },
+            fixture.next_notif().await?
+        );
         assert_eq!(
             TransferNotification::Start { arena, job_id },
             fixture.next_notif().await?
@@ -937,7 +1088,7 @@ mod tests {
             TransferNotification::Stop {
                 arena,
                 job_id,
-                progress: JobProgress::Done,
+                progress: JobStatus::Done,
             },
             fixture.next_notif().await?
         );
@@ -994,6 +1145,10 @@ mod tests {
         proceed.notify_one();
 
         assert_eq!(
+            TransferNotification::Pending { arena, job_id },
+            fixture.next_notif().await?
+        );
+        assert_eq!(
             TransferNotification::Start { arena, job_id },
             fixture.next_notif().await?
         );
@@ -1001,11 +1156,15 @@ mod tests {
             TransferNotification::Stop {
                 arena,
                 job_id,
-                progress: JobProgress::NoPeers,
+                progress: JobStatus::NoPeers,
             },
             fixture.next_notif().await?
         );
         assert_eq!(
+            TransferNotification::Pending { arena, job_id },
+            fixture.next_notif().await?
+        );
+        assert_eq!(
             TransferNotification::Start { arena, job_id },
             fixture.next_notif().await?
         );
@@ -1013,7 +1172,7 @@ mod tests {
             TransferNotification::Stop {
                 arena,
                 job_id,
-                progress: JobProgress::Done,
+                progress: JobStatus::Done,
             },
             fixture.next_notif().await?
         );
@@ -1051,15 +1210,24 @@ mod tests {
             }));
         }
 
-        // Wait until both jobs have reported Stop(NoPeers).
-        let mut stopped_no_peers = 0;
-        while stopped_no_peers < 2 {
-            if let TransferNotification::Stop {
-                progress: JobProgress::NoPeers,
-                ..
-            } = fixture.next_notif().await?
-            {
-                stopped_no_peers += 1;
+        // Wait until both jobs have reported Pending -> Start -> Stop(NoPeers) -> Pending.
+        let mut pending_retries = 0;
+        let mut stopped = [false, false];
+        while pending_retries < 2 {
+            match fixture.next_notif().await? {
+                TransferNotification::Stop {
+                    job_id,
+                    progress: JobStatus::NoPeers,
+                    ..
+                } => {
+                    stopped[(job_id.0 - 1) as usize] = true;
+                }
+                TransferNotification::Pending { job_id, .. }
+                    if stopped[(job_id.0 - 1) as usize] =>
+                {
+                    pending_retries += 1;
+                }
+                _ => {}
             }
         }
         fixture.assert_no_notif().await?;
@@ -1102,6 +1270,10 @@ mod tests {
             }
         });
 
+        assert_eq!(
+            TransferNotification::Pending { arena, job_id },
+            fixture.next_notif().await?
+        );
         fixture.assert_no_notif().await?;
         assert_eq!(0, attempts.load(Ordering::SeqCst));
         assert!(!handle.is_finished());
@@ -1116,10 +1288,11 @@ mod tests {
             TransferNotification::Stop {
                 arena,
                 job_id,
-                progress: JobProgress::Done,
+                progress: JobStatus::Done,
             },
             fixture.next_notif().await?
         );
+        fixture.assert_no_notif().await?;
         assert_eq!(
             JobStatus::Done,
             time::timeout(Duration::from_secs(5), handle).await???
@@ -1161,6 +1334,10 @@ mod tests {
         });
 
         assert_eq!(
+            TransferNotification::Pending { arena, job_id },
+            fixture.next_notif().await?
+        );
+        assert_eq!(
             TransferNotification::Start { arena, job_id },
             fixture.next_notif().await?
         );
@@ -1171,8 +1348,12 @@ mod tests {
             TransferNotification::Stop {
                 arena,
                 job_id,
-                progress: JobProgress::Cancelled,
+                progress: JobStatus::Cancelled,
             },
+            fixture.next_notif().await?
+        );
+        assert_eq!(
+            TransferNotification::Pending { arena, job_id },
             fixture.next_notif().await?
         );
         fixture.assert_no_notif().await?;
@@ -1188,7 +1369,7 @@ mod tests {
             TransferNotification::Stop {
                 arena,
                 job_id,
-                progress: JobProgress::Done,
+                progress: JobStatus::Done,
             },
             fixture.next_notif().await?
         );
@@ -1240,6 +1421,10 @@ mod tests {
 
         for _ in 0..2 {
             assert_eq!(
+                TransferNotification::Pending { arena, job_id },
+                fixture.next_notif().await?
+            );
+            assert_eq!(
                 TransferNotification::Start { arena, job_id },
                 fixture.next_notif().await?
             );
@@ -1248,13 +1433,17 @@ mod tests {
                 TransferNotification::Stop {
                     arena,
                     job_id,
-                    progress: JobProgress::Cancelled,
+                    progress: JobStatus::Cancelled,
                 },
                 fixture.next_notif().await?
             );
             fixture.processor.set_enabled(true);
         }
 
+        assert_eq!(
+            TransferNotification::Pending { arena, job_id },
+            fixture.next_notif().await?
+        );
         assert_eq!(
             TransferNotification::Start { arena, job_id },
             fixture.next_notif().await?
@@ -1263,7 +1452,7 @@ mod tests {
             TransferNotification::Stop {
                 arena,
                 job_id,
-                progress: JobProgress::Done,
+                progress: JobStatus::Done,
             },
             fixture.next_notif().await?
         );
@@ -1301,6 +1490,10 @@ mod tests {
         });
 
         assert_eq!(
+            TransferNotification::Pending { arena, job_id },
+            fixture.next_notif().await?
+        );
+        assert_eq!(
             TransferNotification::Start { arena, job_id },
             fixture.next_notif().await?
         );
@@ -1315,7 +1508,7 @@ mod tests {
             TransferNotification::Stop {
                 arena,
                 job_id,
-                progress: JobProgress::Done,
+                progress: JobStatus::Done,
             },
             fixture.next_notif().await?
         );
@@ -1339,11 +1532,33 @@ mod tests {
             }
         });
 
+        assert_eq!(
+            TransferNotification::Pending {
+                arena,
+                job_id: JobId(24),
+            },
+            fixture.next_notif().await?
+        );
         fixture.assert_no_notif().await?;
         fixture.processor.set_enabled(true);
         assert_eq!(
             JobStatus::Done,
             time::timeout(Duration::from_secs(5), handle2).await???
+        );
+        assert_eq!(
+            TransferNotification::Start {
+                arena,
+                job_id: JobId(24),
+            },
+            fixture.next_notif().await?
+        );
+        assert_eq!(
+            TransferNotification::Stop {
+                arena,
+                job_id: JobId(24),
+                progress: JobStatus::Done,
+            },
+            fixture.next_notif().await?
         );
 
         Ok(())
@@ -1371,6 +1586,13 @@ mod tests {
             });
 
             assert_eq!(
+                TransferNotification::Pending {
+                    arena,
+                    job_id: job1_id,
+                },
+                fixture.next_notif().await?
+            );
+            assert_eq!(
                 TransferNotification::Start {
                     arena,
                     job_id: job1_id,
@@ -1394,6 +1616,14 @@ mod tests {
                 }
             });
 
+            assert_eq!(
+                TransferNotification::Pending {
+                    arena,
+                    job_id: job2_id,
+                },
+                fixture.next_notif().await?
+            );
+
             // Let job 2 reach the permit wait.
             task::yield_now().await;
             task::yield_now().await;
@@ -1409,7 +1639,7 @@ mod tests {
                 TransferNotification::Stop {
                     arena,
                     job_id: job1_id,
-                    progress: JobProgress::Cancelled,
+                    progress: JobStatus::Cancelled,
                 },
                 fixture.next_notif().await?
             );
@@ -1418,13 +1648,28 @@ mod tests {
             assert_eq!(0, job2_runs.load(Ordering::SeqCst));
             assert!(!handle2.is_finished());
 
-            // Re-enabling lets job 2 run.
+            // Re-enabling lets job 2 run without emitting a duplicate Pending.
             fixture.processor.set_enabled(true);
             assert_eq!(
                 JobStatus::Done,
                 time::timeout(Duration::from_secs(5), handle2).await???
             );
             assert_eq!(1, job2_runs.load(Ordering::SeqCst));
+            assert_eq!(
+                TransferNotification::Start {
+                    arena,
+                    job_id: job2_id,
+                },
+                fixture.next_notif().await?
+            );
+            assert_eq!(
+                TransferNotification::Stop {
+                    arena,
+                    job_id: job2_id,
+                    progress: JobStatus::Done,
+                },
+                fixture.next_notif().await?
+            );
         }
 
         Ok(())
@@ -1458,6 +1703,10 @@ mod tests {
         });
 
         assert_eq!(
+            TransferNotification::Pending { arena, job_id },
+            fixture.next_notif().await?
+        );
+        assert_eq!(
             TransferNotification::Start { arena, job_id },
             fixture.next_notif().await?
         );
@@ -1465,8 +1714,12 @@ mod tests {
             TransferNotification::Stop {
                 arena,
                 job_id,
-                progress: JobProgress::NoPeers,
+                progress: JobStatus::NoPeers,
             },
+            fixture.next_notif().await?
+        );
+        assert_eq!(
+            TransferNotification::Pending { arena, job_id },
             fixture.next_notif().await?
         );
 
@@ -1489,7 +1742,7 @@ mod tests {
             TransferNotification::Stop {
                 arena,
                 job_id,
-                progress: JobProgress::Done,
+                progress: JobStatus::Done,
             },
             fixture.next_notif().await?
         );
@@ -1527,6 +1780,10 @@ mod tests {
         });
 
         assert_eq!(
+            TransferNotification::Pending { arena, job_id },
+            fixture.next_notif().await?
+        );
+        assert_eq!(
             TransferNotification::Start { arena, job_id },
             fixture.next_notif().await?
         );
@@ -1542,7 +1799,7 @@ mod tests {
             TransferNotification::Stop {
                 arena,
                 job_id,
-                progress: JobProgress::Done,
+                progress: JobStatus::Done,
             },
             fixture.next_notif().await?
         );
@@ -1661,6 +1918,13 @@ mod tests {
         });
 
         assert_eq!(
+            TransferNotification::Pending {
+                arena,
+                job_id: JobId(1),
+            },
+            fixture.next_notif().await?
+        );
+        assert_eq!(
             TransferNotification::Start {
                 arena,
                 job_id: JobId(1),
@@ -1671,7 +1935,14 @@ mod tests {
             TransferNotification::Stop {
                 arena,
                 job_id: JobId(1),
-                progress: JobProgress::NoPeers,
+                progress: JobStatus::NoPeers,
+            },
+            fixture.next_notif().await?
+        );
+        assert_eq!(
+            TransferNotification::Pending {
+                arena,
+                job_id: JobId(1),
             },
             fixture.next_notif().await?
         );
@@ -1690,6 +1961,13 @@ mod tests {
         assert_eq!(JobStatus::Done, status2);
 
         assert_eq!(
+            TransferNotification::Pending {
+                arena,
+                job_id: JobId(2),
+            },
+            fixture.next_notif().await?
+        );
+        assert_eq!(
             TransferNotification::Start {
                 arena,
                 job_id: JobId(2),
@@ -1700,7 +1978,7 @@ mod tests {
             TransferNotification::Stop {
                 arena,
                 job_id: JobId(2),
-                progress: JobProgress::Done,
+                progress: JobStatus::Done,
             },
             fixture.next_notif().await?
         );
@@ -1710,6 +1988,21 @@ mod tests {
         assert_eq!(
             JobStatus::Done,
             time::timeout(Duration::from_secs(5), handle1).await???
+        );
+        assert_eq!(
+            TransferNotification::Start {
+                arena,
+                job_id: JobId(1),
+            },
+            fixture.next_notif().await?
+        );
+        assert_eq!(
+            TransferNotification::Stop {
+                arena,
+                job_id: JobId(1),
+                progress: JobStatus::Done,
+            },
+            fixture.next_notif().await?
         );
 
         Ok(())
@@ -1739,6 +2032,13 @@ mod tests {
 
         time::timeout(Duration::from_secs(5), barrier.wait()).await?;
         assert_eq!(
+            TransferNotification::Pending {
+                arena,
+                job_id: JobId(1),
+            },
+            fixture.next_notif().await?
+        );
+        assert_eq!(
             TransferNotification::Start {
                 arena,
                 job_id: JobId(1),
@@ -1754,7 +2054,7 @@ mod tests {
             TransferNotification::Stop {
                 arena,
                 job_id: JobId(1),
-                progress: JobProgress::Cancelled,
+                progress: JobStatus::Cancelled,
             },
             fixture.next_notif().await?
         );
@@ -1771,11 +2071,34 @@ mod tests {
         .await??;
         assert_eq!(JobStatus::Done, status2);
 
+        assert_eq!(
+            TransferNotification::Pending {
+                arena,
+                job_id: JobId(2),
+            },
+            fixture.next_notif().await?
+        );
+        assert_eq!(
+            TransferNotification::Start {
+                arena,
+                job_id: JobId(2),
+            },
+            fixture.next_notif().await?
+        );
+        assert_eq!(
+            TransferNotification::Stop {
+                arena,
+                job_id: JobId(2),
+                progress: JobStatus::Done,
+            },
+            fixture.next_notif().await?
+        );
+
         Ok(())
     }
 
     #[tokio::test]
-    async fn aborting_disabled_job_sends_no_notifications() -> anyhow::Result<()> {
+    async fn aborting_disabled_job_sends_pending_and_idle() -> anyhow::Result<()> {
         let mut fixture = Fixture::setup(1);
         let arena = Fixture::arena();
         fixture.processor.set_enabled(false);
@@ -1791,18 +2114,32 @@ mod tests {
             }
         });
 
-        task::yield_now().await;
+        assert_eq!(
+            TransferNotification::Pending {
+                arena,
+                job_id: JobId(1),
+            },
+            fixture.next_notif().await?
+        );
+
         handle.abort();
         let join_err = handle.await.expect_err("expected task cancellation");
         assert!(join_err.is_cancelled());
 
+        assert_eq!(
+            TransferNotification::Idle {
+                arena,
+                job_id: JobId(1),
+            },
+            fixture.next_notif().await?
+        );
         fixture.assert_no_notif().await?;
 
         Ok(())
     }
 
     #[tokio::test]
-    async fn aborting_job_waiting_for_permit_sends_no_notifications() -> anyhow::Result<()> {
+    async fn aborting_job_waiting_for_permit_sends_pending_and_idle() -> anyhow::Result<()> {
         let mut fixture = Fixture::setup(1);
         let arena = Fixture::arena();
         let release1 = Arc::new(Notify::new());
@@ -1824,6 +2161,13 @@ mod tests {
         });
 
         assert_eq!(
+            TransferNotification::Pending {
+                arena,
+                job_id: JobId(1),
+            },
+            fixture.next_notif().await?
+        );
+        assert_eq!(
             TransferNotification::Start {
                 arena,
                 job_id: JobId(1),
@@ -1842,11 +2186,25 @@ mod tests {
             }
         });
 
-        task::yield_now().await;
+        assert_eq!(
+            TransferNotification::Pending {
+                arena,
+                job_id: JobId(2),
+            },
+            fixture.next_notif().await?
+        );
         task::yield_now().await;
         handle2.abort();
         let join_err = handle2.await.expect_err("expected task cancellation");
         assert!(join_err.is_cancelled());
+
+        assert_eq!(
+            TransferNotification::Idle {
+                arena,
+                job_id: JobId(2),
+            },
+            fixture.next_notif().await?
+        );
 
         release1.notify_one();
         assert_eq!(
@@ -1857,7 +2215,7 @@ mod tests {
             TransferNotification::Stop {
                 arena,
                 job_id: JobId(1),
-                progress: JobProgress::Done,
+                progress: JobStatus::Done,
             },
             fixture.next_notif().await?
         );
@@ -1867,7 +2225,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn aborting_job_waiting_for_new_peer_does_not_send_duplicate_stop() -> anyhow::Result<()>
+    async fn aborting_job_waiting_for_new_peer_sends_idle_not_duplicate_stop() -> anyhow::Result<()>
     {
         let mut fixture = Fixture::setup(1);
         let arena = Fixture::arena();
@@ -1884,6 +2242,13 @@ mod tests {
         });
 
         assert_eq!(
+            TransferNotification::Pending {
+                arena,
+                job_id: JobId(1),
+            },
+            fixture.next_notif().await?
+        );
+        assert_eq!(
             TransferNotification::Start {
                 arena,
                 job_id: JobId(1),
@@ -1894,7 +2259,14 @@ mod tests {
             TransferNotification::Stop {
                 arena,
                 job_id: JobId(1),
-                progress: JobProgress::NoPeers,
+                progress: JobStatus::NoPeers,
+            },
+            fixture.next_notif().await?
+        );
+        assert_eq!(
+            TransferNotification::Pending {
+                arena,
+                job_id: JobId(1),
             },
             fixture.next_notif().await?
         );
@@ -1903,6 +2275,13 @@ mod tests {
         let join_err = handle.await.expect_err("expected task cancellation");
         assert!(join_err.is_cancelled());
 
+        assert_eq!(
+            TransferNotification::Idle {
+                arena,
+                job_id: JobId(1),
+            },
+            fixture.next_notif().await?
+        );
         fixture.assert_no_notif().await?;
 
         Ok(())
@@ -1918,15 +2297,49 @@ mod tests {
         let active = Arc::new(AtomicUsize::new(0));
         let max_active = Arc::new(AtomicUsize::new(0));
 
+        let collector_stop = CancellationToken::new();
+        let collector = task::spawn({
+            let mut rx = fixture.processor.subscribe();
+            let stop = collector_stop.clone();
+            async move {
+                let mut notifs = Vec::new();
+                loop {
+                    tokio::select! {
+                        res = rx.recv() => {
+                            match res {
+                                Ok(n) => notifs.push(n),
+                                Err(broadcast::error::RecvError::Closed) => break,
+                                Err(broadcast::error::RecvError::Lagged(n)) => {
+                                    panic!("notification collector lagged by {n}");
+                                }
+                            }
+                        }
+                        _ = stop.cancelled() => {
+                            while let Ok(n) = rx.try_recv() {
+                                notifs.push(n);
+                            }
+                            break;
+                        }
+                    }
+                }
+                notifs
+            }
+        });
+        // Unused receiver on fixture; drop it so only collector tracks events.
+        drop(fixture.notif_rx);
+
         let mut handles = Vec::new();
+        let mut expected_jobs = Vec::new();
         for idx in 0..JOB_COUNT {
             let processor = Arc::clone(&fixture.processor);
             let active = Arc::clone(&active);
             let max_active = Arc::clone(&max_active);
             let attempts = Arc::new(AtomicUsize::new(0));
+            let job_id = JobId(idx as u64 + 1);
+            expected_jobs.push((arena, job_id));
             handles.push(task::spawn(async move {
                 processor
-                    .run_processor(arena, JobId(idx as u64 + 1), move |_progress, shutdown| {
+                    .run_processor(arena, job_id, move |_progress, shutdown| {
                         let active = Arc::clone(&active);
                         let max_active = Arc::clone(&max_active);
                         let attempts = Arc::clone(&attempts);
@@ -1976,6 +2389,10 @@ mod tests {
         driver.abort();
         let _ = driver.await;
 
+        collector_stop.cancel();
+        let notifs = time::timeout(Duration::from_secs(5), collector).await??;
+        assert_valid_transitions(&notifs, &expected_jobs)?;
+
         assert_eq!(0, active.load(Ordering::SeqCst));
         assert!(max_active.load(Ordering::SeqCst) <= PARALLELISM);
 
@@ -2024,6 +2441,10 @@ mod tests {
             }
         });
 
+        assert_eq!(
+            TransferNotification::Pending { arena, job_id },
+            fixture.next_notif().await?
+        );
         fixture.assert_no_notif().await?;
         assert_eq!(0, attempts.load(Ordering::SeqCst));
         assert!(!handle.is_finished());
@@ -2039,10 +2460,11 @@ mod tests {
             TransferNotification::Stop {
                 arena,
                 job_id,
-                progress: JobProgress::Done,
+                progress: JobStatus::Done,
             },
             fixture.next_notif().await?
         );
+        fixture.assert_no_notif().await?;
         assert_eq!(
             JobStatus::Done,
             time::timeout(Duration::from_secs(5), handle).await???
@@ -2056,6 +2478,7 @@ mod tests {
     async fn zero_parallelism_never_starts_jobs() -> anyhow::Result<()> {
         let mut fixture = Fixture::setup(0);
         let arena = Fixture::arena();
+        let job_id = JobId(31);
         let attempts = Arc::new(AtomicUsize::new(0));
 
         let handle = task::spawn({
@@ -2063,7 +2486,7 @@ mod tests {
             let attempts = Arc::clone(&attempts);
             async move {
                 processor
-                    .run_processor(arena, JobId(31), move |_progress, _shutdown| {
+                    .run_processor(arena, job_id, move |_progress, _shutdown| {
                         let attempts = Arc::clone(&attempts);
                         async move {
                             attempts.fetch_add(1, Ordering::SeqCst);
@@ -2074,6 +2497,10 @@ mod tests {
             }
         });
 
+        assert_eq!(
+            TransferNotification::Pending { arena, job_id },
+            fixture.next_notif().await?
+        );
         fixture.assert_no_notif().await?;
         assert_eq!(0, attempts.load(Ordering::SeqCst));
         assert!(!handle.is_finished());
@@ -2081,6 +2508,10 @@ mod tests {
         handle.abort();
         let join_err = handle.await.expect_err("expected task cancellation");
         assert!(join_err.is_cancelled());
+        assert_eq!(
+            TransferNotification::Idle { arena, job_id },
+            fixture.next_notif().await?
+        );
         fixture.assert_no_notif().await?;
 
         Ok(())
@@ -2113,6 +2544,10 @@ mod tests {
         assert_eq!(JobStatus::Cancelled, status);
         assert_eq!(1, attempts.load(Ordering::SeqCst));
         assert_eq!(
+            TransferNotification::Pending { arena, job_id },
+            fixture.next_notif().await?
+        );
+        assert_eq!(
             TransferNotification::Start { arena, job_id },
             fixture.next_notif().await?
         );
@@ -2120,7 +2555,7 @@ mod tests {
             TransferNotification::Stop {
                 arena,
                 job_id,
-                progress: JobProgress::Cancelled,
+                progress: JobStatus::Cancelled,
             },
             fixture.next_notif().await?
         );
@@ -2168,6 +2603,10 @@ mod tests {
         let shutdown = time::timeout(Duration::from_secs(5), token_rx).await??;
         assert!(!shutdown.is_cancelled());
         assert_eq!(
+            TransferNotification::Pending { arena, job_id },
+            fixture.next_notif().await?
+        );
+        assert_eq!(
             TransferNotification::Start { arena, job_id },
             fixture.next_notif().await?
         );
@@ -2181,7 +2620,7 @@ mod tests {
             TransferNotification::Stop {
                 arena,
                 job_id,
-                progress: JobProgress::Cancelled,
+                progress: JobStatus::Cancelled,
             },
             fixture.next_notif().await?
         );
@@ -2292,6 +2731,10 @@ mod tests {
         );
         assert_eq!(2, attempts.load(Ordering::SeqCst));
         assert_eq!(
+            TransferNotification::Pending { arena, job_id },
+            fixture.next_notif().await?
+        );
+        assert_eq!(
             TransferNotification::Start { arena, job_id },
             fixture.next_notif().await?
         );
@@ -2299,11 +2742,15 @@ mod tests {
             TransferNotification::Stop {
                 arena,
                 job_id,
-                progress: JobProgress::Cancelled,
+                progress: JobStatus::Cancelled,
             },
             fixture.next_notif().await?
         );
         assert_eq!(
+            TransferNotification::Pending { arena, job_id },
+            fixture.next_notif().await?
+        );
+        assert_eq!(
             TransferNotification::Start { arena, job_id },
             fixture.next_notif().await?
         );
@@ -2311,7 +2758,7 @@ mod tests {
             TransferNotification::Stop {
                 arena,
                 job_id,
-                progress: JobProgress::Done,
+                progress: JobStatus::Done,
             },
             fixture.next_notif().await?
         );
@@ -2345,6 +2792,10 @@ mod tests {
         });
 
         assert_eq!(
+            TransferNotification::Pending { arena, job_id },
+            fixture.next_notif().await?
+        );
+        assert_eq!(
             TransferNotification::Start { arena, job_id },
             fixture.next_notif().await?
         );
@@ -2352,8 +2803,12 @@ mod tests {
             TransferNotification::Stop {
                 arena,
                 job_id,
-                progress: JobProgress::NoPeers,
+                progress: JobStatus::NoPeers,
             },
+            fixture.next_notif().await?
+        );
+        assert_eq!(
+            TransferNotification::Pending { arena, job_id },
             fixture.next_notif().await?
         );
         fixture.assert_no_notif().await?;
@@ -2363,7 +2818,375 @@ mod tests {
         handle.abort();
         let join_err = handle.await.expect_err("expected task cancellation");
         assert!(join_err.is_cancelled());
+        assert_eq!(
+            TransferNotification::Idle { arena, job_id },
+            fixture.next_notif().await?
+        );
         fixture.assert_no_notif().await?;
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn aborting_job_disabled_while_waiting_for_permit_sends_single_pending_and_idle()
+    -> anyhow::Result<()> {
+        let mut fixture = Fixture::setup(1);
+        let arena = Fixture::arena();
+        let job_id = JobId(39);
+
+        // Hold the sole permit so the job stays pending waiting for a permit.
+        let holder = Arc::clone(&fixture.processor);
+        let _permit = holder.limiter.acquire().await?;
+
+        let handle = task::spawn({
+            let processor = Arc::clone(&fixture.processor);
+            async move {
+                processor
+                    .run_processor(arena, job_id, |_progress, _shutdown| async {
+                        Ok(JobStatus::Done)
+                    })
+                    .await
+            }
+        });
+
+        assert_eq!(
+            TransferNotification::Pending { arena, job_id },
+            fixture.next_notif().await?
+        );
+        task::yield_now().await;
+
+        // Disabling while pending must not send Idle or a duplicate Pending.
+        fixture.processor.set_enabled(false);
+        fixture.assert_no_notif().await?;
+
+        // Aborting while disabled must send Idle.
+        handle.abort();
+        let join_err = handle.await.expect_err("expected task cancellation");
+        assert!(join_err.is_cancelled());
+
+        assert_eq!(
+            TransferNotification::Idle { arena, job_id },
+            fixture.next_notif().await?
+        );
+        fixture.assert_no_notif().await?;
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn aborting_job_waiting_after_disable_sends_pending_and_idle() -> anyhow::Result<()> {
+        let mut fixture = Fixture::setup(1);
+        let arena = Fixture::arena();
+        let job_id = JobId(40);
+
+        let handle = task::spawn({
+            let processor = Arc::clone(&fixture.processor);
+            async move {
+                processor
+                    .run_processor(arena, job_id, |_progress, shutdown| async move {
+                        shutdown.cancelled().await;
+                        Err(JobError::Cancelled)
+                    })
+                    .await
+            }
+        });
+
+        assert_eq!(
+            TransferNotification::Pending { arena, job_id },
+            fixture.next_notif().await?
+        );
+        assert_eq!(
+            TransferNotification::Start { arena, job_id },
+            fixture.next_notif().await?
+        );
+
+        fixture.processor.set_enabled(false);
+        assert_eq!(
+            TransferNotification::Stop {
+                arena,
+                job_id,
+                progress: JobStatus::Cancelled,
+            },
+            fixture.next_notif().await?
+        );
+        assert_eq!(
+            TransferNotification::Pending { arena, job_id },
+            fixture.next_notif().await?
+        );
+        fixture.assert_no_notif().await?;
+
+        handle.abort();
+        let join_err = handle.await.expect_err("expected task cancellation");
+        assert!(join_err.is_cancelled());
+        assert_eq!(
+            TransferNotification::Idle { arena, job_id },
+            fixture.next_notif().await?
+        );
+        fixture.assert_no_notif().await?;
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn aborting_retrying_job_after_no_peers_while_waiting_for_permit_sends_idle()
+    -> anyhow::Result<()> {
+        let mut fixture = Fixture::setup(1);
+        let arena = Fixture::arena();
+        let job_id = JobId(41);
+
+        let handle = task::spawn({
+            let processor = Arc::clone(&fixture.processor);
+            async move {
+                processor
+                    .run_processor(arena, job_id, |_progress, _shutdown| async {
+                        Err(JobError::Household(HouseholdOperationError::NoPeers))
+                    })
+                    .await
+            }
+        });
+
+        assert_eq!(
+            TransferNotification::Pending { arena, job_id },
+            fixture.next_notif().await?
+        );
+        assert_eq!(
+            TransferNotification::Start { arena, job_id },
+            fixture.next_notif().await?
+        );
+        assert_eq!(
+            TransferNotification::Stop {
+                arena,
+                job_id,
+                progress: JobStatus::NoPeers,
+            },
+            fixture.next_notif().await?
+        );
+        assert_eq!(
+            TransferNotification::Pending { arena, job_id },
+            fixture.next_notif().await?
+        );
+
+        // Hold the sole permit so the retry stays in Pending state after a peer connects.
+        let holder = Arc::clone(&fixture.processor);
+        let _permit = holder.limiter.acquire().await?;
+        fixture.peer_status.connect(Fixture::peer_a());
+
+        fixture.assert_no_notif().await?;
+
+        handle.abort();
+        let join_err = handle.await.expect_err("expected task cancellation");
+        assert!(join_err.is_cancelled());
+
+        assert_eq!(
+            TransferNotification::Idle { arena, job_id },
+            fixture.next_notif().await?
+        );
+        fixture.assert_no_notif().await?;
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn aborting_retrying_job_after_disable_while_waiting_for_permit_sends_idle()
+    -> anyhow::Result<()> {
+        let mut fixture = Fixture::setup(1);
+        let arena = Fixture::arena();
+        let job_id = JobId(42);
+
+        let handle = task::spawn({
+            let processor = Arc::clone(&fixture.processor);
+            async move {
+                processor
+                    .run_processor(arena, job_id, |_progress, shutdown| async move {
+                        shutdown.cancelled().await;
+                        Err(JobError::Cancelled)
+                    })
+                    .await
+            }
+        });
+
+        assert_eq!(
+            TransferNotification::Pending { arena, job_id },
+            fixture.next_notif().await?
+        );
+        assert_eq!(
+            TransferNotification::Start { arena, job_id },
+            fixture.next_notif().await?
+        );
+
+        fixture.processor.set_enabled(false);
+        assert_eq!(
+            TransferNotification::Stop {
+                arena,
+                job_id,
+                progress: JobStatus::Cancelled,
+            },
+            fixture.next_notif().await?
+        );
+        assert_eq!(
+            TransferNotification::Pending { arena, job_id },
+            fixture.next_notif().await?
+        );
+
+        // Hold the sole permit so the retry stays in Pending state after re-enabling.
+        let holder = Arc::clone(&fixture.processor);
+        let _permit = holder.limiter.acquire().await?;
+        fixture.processor.set_enabled(true);
+
+        fixture.assert_no_notif().await?;
+
+        handle.abort();
+        let join_err = handle.await.expect_err("expected task cancellation");
+        assert!(join_err.is_cancelled());
+
+        assert_eq!(
+            TransferNotification::Idle { arena, job_id },
+            fixture.next_notif().await?
+        );
+        fixture.assert_no_notif().await?;
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn closing_limiter_abandons_pending_job_with_idle() -> anyhow::Result<()> {
+        let mut fixture = Fixture::setup(0);
+        let arena = Fixture::arena();
+        let job_id = JobId(43);
+
+        let handle = task::spawn({
+            let processor = Arc::clone(&fixture.processor);
+            async move {
+                processor
+                    .run_processor(arena, job_id, |_progress, _shutdown| async {
+                        Ok(JobStatus::Done)
+                    })
+                    .await
+            }
+        });
+
+        assert_eq!(
+            TransferNotification::Pending { arena, job_id },
+            fixture.next_notif().await?
+        );
+        task::yield_now().await;
+
+        fixture.processor.limiter.close();
+
+        let res = time::timeout(Duration::from_secs(5), handle).await??;
+        assert!(res.is_err());
+
+        assert_eq!(
+            TransferNotification::Idle { arena, job_id },
+            fixture.next_notif().await?
+        );
+        fixture.assert_no_notif().await?;
+
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_jobs_with_aborts_maintain_valid_notification_transitions()
+    -> anyhow::Result<()> {
+        const PARALLELISM: usize = 2;
+        const JOB_COUNT: usize = 12;
+
+        let fixture = Fixture::setup(PARALLELISM as u32);
+        let arena = Fixture::arena();
+
+        let collector_stop = CancellationToken::new();
+        let collector = task::spawn({
+            let mut rx = fixture.processor.subscribe();
+            let stop = collector_stop.clone();
+            async move {
+                let mut notifs = Vec::new();
+                loop {
+                    tokio::select! {
+                        res = rx.recv() => {
+                            match res {
+                                Ok(n) => notifs.push(n),
+                                Err(broadcast::error::RecvError::Closed) => break,
+                                Err(broadcast::error::RecvError::Lagged(n)) => {
+                                    panic!("notification collector lagged by {n}");
+                                }
+                            }
+                        }
+                        _ = stop.cancelled() => {
+                            while let Ok(n) = rx.try_recv() {
+                                notifs.push(n);
+                            }
+                            break;
+                        }
+                    }
+                }
+                notifs
+            }
+        });
+        drop(fixture.notif_rx);
+
+        let mut handles = Vec::new();
+        for idx in 0..JOB_COUNT {
+            let processor = Arc::clone(&fixture.processor);
+            let attempts = Arc::new(AtomicUsize::new(0));
+            let job_id = JobId(idx as u64 + 1);
+            handles.push(task::spawn(async move {
+                processor
+                    .run_processor(arena, job_id, move |_progress, shutdown| {
+                        let attempts = Arc::clone(&attempts);
+                        async move {
+                            match attempts.fetch_add(1, Ordering::SeqCst) {
+                                0 => Err(JobError::Household(HouseholdOperationError::NoPeers)),
+                                _ => tokio::select! {
+                                    _ = shutdown.cancelled() => Err(JobError::Cancelled),
+                                    _ = time::sleep(Duration::from_millis(10)) => Ok(JobStatus::Done),
+                                },
+                            }
+                        }
+                    })
+                    .await
+            }));
+        }
+
+        // Toggle enabled state, connect peers, and abort a subset of jobs at
+        // different points in their lifecycle (pending, running, waiting).
+        for i in 0..6 {
+            time::sleep(Duration::from_millis(5)).await;
+            if i == 1 {
+                fixture.processor.set_enabled(false);
+            } else if i == 3 {
+                fixture.processor.set_enabled(true);
+            }
+            if i % 2 == 0 {
+                fixture.peer_status.connect(Fixture::peer_a());
+            }
+            if i < 4 {
+                handles[i * 3].abort();
+            }
+        }
+        fixture.processor.set_enabled(true);
+        fixture.peer_status.connect(Fixture::peer_a());
+
+        for (idx, handle) in handles.into_iter().enumerate() {
+            if idx % 3 == 0 {
+                let _ = handle.await;
+            } else {
+                assert_eq!(
+                    JobStatus::Done,
+                    time::timeout(Duration::from_secs(5), handle).await???
+                );
+            }
+        }
+
+        collector_stop.cancel();
+        let notifs = time::timeout(Duration::from_secs(5), collector).await??;
+
+        // Every non-aborted job must have completed, and every job that emitted
+        // any notification must follow valid transitions and end in Stop or Idle.
+        let completed_jobs: Vec<_> = (0..JOB_COUNT)
+            .filter(|idx| idx % 3 != 0)
+            .map(|idx| (arena, JobId(idx as u64 + 1)))
+            .collect();
+        assert_valid_transitions(&notifs, &completed_jobs)?;
 
         Ok(())
     }

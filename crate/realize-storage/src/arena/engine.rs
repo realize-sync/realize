@@ -44,6 +44,9 @@ pub enum JobStatus {
     /// unconnected peers. The job should be retried after peers have
     /// connected.
     NoPeers,
+
+    /// The job could not be processed successfully.
+    Failed,
 }
 
 /// Build a job from a path, if possible.
