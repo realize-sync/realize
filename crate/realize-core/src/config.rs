@@ -9,12 +9,12 @@ pub struct Config {
     #[serde(flatten)]
     pub storage: StorageConfig,
     #[serde(default)]
-    pub background: BackgroundConfig,
+    pub transfer: TransferConfig,
 }
 
 /// Background section of the configuration file.
 #[derive(Clone, Debug, serde::Deserialize, serde::Serialize, PartialEq, Eq, Default)]
-pub struct BackgroundConfig {
+pub struct TransferConfig {
     /// If false, background downloads are disabled at startup.
     ///
     /// Background downloads are enabled by default.
@@ -46,7 +46,7 @@ impl Config {
                     db: PathBuf::from("cache.db"), // Default for backward compatibility
                 },
             },
-            background: BackgroundConfig::default(),
+            transfer: TransferConfig::default(),
         }
     }
 }
@@ -73,7 +73,7 @@ mod tests {
             max_parallel_hashers = 4
             debounce = "500ms"
 
-            [background]
+            [transfer]
             enabled = false
             max_simultaneous_downloads = 16
         "#;
@@ -101,7 +101,7 @@ mod tests {
                         debounce: Some(HumanDuration::from_millis(500)),
                     }
                 },
-                background: BackgroundConfig { enabled: Some(false), max_simultaneous_downloads: Some(16), ..BackgroundConfig::default()}
+                transfer: TransferConfig { enabled: Some(false), max_simultaneous_downloads: Some(16), ..TransferConfig::default()}
             });
     }
 
@@ -123,7 +123,7 @@ mod tests {
                     },
                     watcher: realize_storage::config::WatcherConfig::default()
                 },
-                background: BackgroundConfig::default()
+                transfer: TransferConfig::default()
             }
         );
     }

@@ -51,8 +51,8 @@ impl SetupHelper {
         let job_processor_guard = storage.set_job_processor(Transfer::new(
             &household,
             &storage,
-            config.background.enabled.unwrap_or(true),
-            config.background.max_simultaneous_downloads.unwrap_or(8),
+            config.transfer.enabled.unwrap_or(true),
+            config.transfer.max_simultaneous_downloads.unwrap_or(8),
         ))?;
 
         Ok(Self {
