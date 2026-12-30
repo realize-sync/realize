@@ -1,4 +1,4 @@
-use realize_storage::{Job, JobId};
+use realize_storage::{Job, JobId, JobStatus};
 use realize_types::Arena;
 use std::sync::Arc;
 
@@ -121,6 +121,17 @@ impl JobProgress {
             JobProgress::Cancelled => true,
             JobProgress::NoPeers => false,
             JobProgress::Failed(_) => false,
+        }
+    }
+}
+
+impl From<&JobStatus> for JobProgress {
+    fn from(status: &JobStatus) -> Self {
+        match status {
+            JobStatus::Done => JobProgress::Done,
+            JobStatus::Abandoned(_) => JobProgress::Abandoned,
+            JobStatus::Cancelled => JobProgress::Cancelled,
+            JobStatus::NoPeers => JobProgress::NoPeers,
         }
     }
 }

@@ -8,6 +8,25 @@ pub struct Config {
     pub network: NetworkConfig,
     #[serde(flatten)]
     pub storage: StorageConfig,
+    pub download: Option<BackgroundConfig>,
+}
+
+/// Background section of the configuration file.
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize, PartialEq, Eq, Default)]
+pub struct BackgroundConfig {
+    /// If false, background downloads are disabled at startup.
+    ///
+    /// Background downloads are enabled by default.
+    ///
+    /// Even when disabled in the configuration, background downloads
+    /// can still be enabled using the command-line tool.
+    pub enabled: Option<bool>,
+
+    /// Limit the number of background downloads that can run at the same time time.
+    ///
+    /// Setting that number to 0 completely disables background
+    /// downloads.
+    pub max_simultaneous_downloads: Option<u32>,
 }
 
 impl Default for Config {
@@ -26,6 +45,7 @@ impl Config {
                     db: PathBuf::from("cache.db"), // Default for backward compatibility
                 },
             },
+            download: None,
         }
     }
 }
@@ -51,6 +71,10 @@ mod tests {
             [watcher]
             max_parallel_hashers = 4
             debounce = "500ms"
+
+            [download]
+            enabled = false
+            max_simultaneous_downloads = 16
         "#;
 
         let config: Config = toml::from_str(toml_str).unwrap();
@@ -76,6 +100,7 @@ mod tests {
                         debounce: Some(HumanDuration::from_millis(500)),
                     }
                 },
+                download: Some(BackgroundConfig { enabled: Some(false), max_simultaneous_downloads: Some(16), ..BackgroundConfig::default()})
             });
     }
 
@@ -97,6 +122,7 @@ mod tests {
                     },
                     watcher: realize_storage::config::WatcherConfig::default()
                 },
+                download: None,
             }
         );
     }

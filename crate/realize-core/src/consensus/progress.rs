@@ -1,4 +1,4 @@
-use super::types::{TransferNotification, JobAction};
+use super::types::{JobAction, TransferNotification};
 use realize_storage::JobId;
 use realize_types::Arena;
 use std::time::{Duration, Instant};

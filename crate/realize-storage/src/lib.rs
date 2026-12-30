@@ -38,6 +38,17 @@ pub use error::{SanityCheck, StorageError};
 pub use global::fs::{FileContent, Filesystem, FsLoc};
 pub use types::{Inode, JobId};
 
+/// Processor for external jobs.
+pub trait JobProcessor: Sync + Send + 'static {
+    /// Process a single external job.
+    fn process(
+        &self,
+        arena: Arena,
+        job_id: JobId,
+        job: Job,
+    ) -> impl Future<Output = Result<JobStatus, anyhow::Error>> + Send;
+}
+
 /// Local storage, including the real store and an unreal cache.
 pub struct Storage {
     cache: Arc<Filesystem>,

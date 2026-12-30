@@ -1356,6 +1356,7 @@ dependencies = [
  "realize-storage",
  "realize-types",
  "redb",
+ "scopeguard",
  "serde",
  "serial_test",
  "tempfile",
