@@ -7,6 +7,17 @@ use std::time::Instant;
 
 #[tokio::test]
 async fn file_drop() -> anyhow::Result<()> {
+    // In this scenario, A acts as a file drop: files added into A are
+    // reported, downloaded to B, then deleted.
+    //
+    // This is implemented as follows:
+    //
+    // - B is set up as owner for the arena. B downloads everything
+    // and realize it locally.
+    //
+    // - As noon as B reports itself as owner for a file, A unrealizes
+    // the file and, since its quota is 0, drops it immediately.
+
     let a = HouseholdFixture::a();
     let b = HouseholdFixture::b();
     let arena = HouseholdFixture::test_arena();
@@ -16,6 +27,8 @@ async fn file_drop() -> anyhow::Result<()> {
         .await?
         .interconnected()
         .run(async |_household_a, _household_b| {
+            log::debug!("** 0. A wants to watch everything, B wants to own everything");
+
             let storage_a = fixture.storage(a)?;
             storage_a.set_arena_mark(arena, Mark::Watch).await?;
             let storage_b = fixture.storage(b)?;
@@ -30,6 +43,8 @@ async fn file_drop() -> anyhow::Result<()> {
 
             // write a file to a; it'll get downloaded by b then a's
             // copy will be deleted.
+            log::debug!("** 1. write 'foo' to A, to be downloaded");
+
             let content = b"foo!".repeat(2 * 1024 * 1024 / 4); // 2M
             let hash = hash::digest(&content);
 
@@ -38,7 +53,10 @@ async fn file_drop() -> anyhow::Result<()> {
             let foo_a = foo.within(&root_a);
             std::fs::write(&foo_a, content.as_slice())?;
 
-            // foo must be gone from A
+            log::debug!(
+                "*** 2. 'foo' written to A, waiting for B to download and A to unrealizeit"
+            );
+
             let limit = Instant::now() + Duration::from_secs(10);
             while foo_a.exists() && Instant::now() < limit {
                 tokio::time::sleep(Duration::from_millis(100)).await;
@@ -51,6 +69,8 @@ async fn file_drop() -> anyhow::Result<()> {
             assert!(foo_b.exists());
 
             assert_eq!(hash, hash::digest(std::fs::read_to_string(foo_b)?));
+
+            log::debug!("*** 3. Waiting for A to drop 'foo' from its local cache");
 
             // foo must be available in A, in the cache, but the local
             // copy that was moved into the cache must eventually be
