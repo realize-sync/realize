@@ -8,7 +8,8 @@ pub struct Config {
     pub network: NetworkConfig,
     #[serde(flatten)]
     pub storage: StorageConfig,
-    pub download: Option<BackgroundConfig>,
+    #[serde(default)]
+    pub background: BackgroundConfig,
 }
 
 /// Background section of the configuration file.
@@ -45,7 +46,7 @@ impl Config {
                     db: PathBuf::from("cache.db"), // Default for backward compatibility
                 },
             },
-            download: None,
+            background: BackgroundConfig::default(),
         }
     }
 }
@@ -72,7 +73,7 @@ mod tests {
             max_parallel_hashers = 4
             debounce = "500ms"
 
-            [download]
+            [background]
             enabled = false
             max_simultaneous_downloads = 16
         "#;
@@ -100,7 +101,7 @@ mod tests {
                         debounce: Some(HumanDuration::from_millis(500)),
                     }
                 },
-                download: Some(BackgroundConfig { enabled: Some(false), max_simultaneous_downloads: Some(16), ..BackgroundConfig::default()})
+                background: BackgroundConfig { enabled: Some(false), max_simultaneous_downloads: Some(16), ..BackgroundConfig::default()}
             });
     }
 
@@ -122,7 +123,7 @@ mod tests {
                     },
                     watcher: realize_storage::config::WatcherConfig::default()
                 },
-                download: None,
+                background: BackgroundConfig::default()
             }
         );
     }

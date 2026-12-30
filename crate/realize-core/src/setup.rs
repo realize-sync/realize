@@ -1,11 +1,12 @@
 use super::config::Config;
+use crate::consensus::processor::HouseholdJobProcessor;
 use crate::fs::downloader::Downloader;
 use crate::fs::fuse::{self, FuseHandle};
 use crate::rpc::Household;
 use crate::rpc::control::server::ControlServer;
 use anyhow::Context;
 use realize_network::{Networking, Server, unixsocket};
-use realize_storage::Storage;
+use realize_storage::{JobProcessorGuard, Storage};
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -17,6 +18,7 @@ pub struct SetupHelper {
     pub networking: Networking,
     pub storage: Arc<Storage>,
     pub household: Arc<Household>,
+    _job_processor_guard: JobProcessorGuard,
 }
 
 impl SetupHelper {
@@ -46,11 +48,18 @@ impl SetupHelper {
                 .join(", ")
         );
         let household = Household::spawn(local, networking.clone(), storage.clone())?;
+        let job_processor_guard = storage.set_job_processor(HouseholdJobProcessor::new(
+            &household,
+            &storage,
+            config.background.enabled.unwrap_or(true),
+            config.background.max_simultaneous_downloads.unwrap_or(8),
+        ))?;
 
         Ok(Self {
             networking,
             storage,
             household,
+            _job_processor_guard: job_processor_guard,
         })
     }
 
@@ -114,16 +123,10 @@ impl SetupHelper {
     /// Setup server as specified in the configuration.
     ///
     /// The returned server is configured, but not started.
-    pub async fn setup_server(self) -> anyhow::Result<Arc<Server>> {
-        let SetupHelper {
-            networking,
-            household,
-            ..
-        } = self;
-
-        let mut server = Server::new(networking.clone());
-        household.keep_all_connected()?;
-        household.register(&mut server);
+    pub async fn setup_server(&self) -> anyhow::Result<Arc<Server>> {
+        let mut server = Server::new(self.networking.clone());
+        self.household.keep_all_connected()?;
+        self.household.register(&mut server);
 
         Ok(Arc::new(server))
     }
