@@ -1,5 +1,5 @@
 use super::config::Config;
-use crate::consensus::processor::HouseholdJobProcessor;
+use crate::consensus::transfer::Transfer;
 use crate::fs::downloader::Downloader;
 use crate::fs::fuse::{self, FuseHandle};
 use crate::rpc::Household;
@@ -48,7 +48,7 @@ impl SetupHelper {
                 .join(", ")
         );
         let household = Household::spawn(local, networking.clone(), storage.clone())?;
-        let job_processor_guard = storage.set_job_processor(HouseholdJobProcessor::new(
+        let job_processor_guard = storage.set_job_processor(Transfer::new(
             &household,
             &storage,
             config.background.enabled.unwrap_or(true),

@@ -11,21 +11,22 @@ use std::time::Duration;
 use tokio::sync::{Semaphore, SemaphorePermit, broadcast, watch};
 use tokio_util::sync::CancellationToken;
 
-/// Execute jobs on the given [`Household`].
-pub(crate) struct HouseholdJobProcessor {
-    inner: Arc<InnerProcessor<HouseholdPeerStatus>>,
+/// Execute jobs on the given [`Household`] to transfer
+/// files between peers..
+pub(crate) struct Transfer {
+    inner: Arc<InnerTransfer<HouseholdPeerStatus>>,
     household: Arc<Household>,
     storage: Arc<Storage>,
 }
 
-impl HouseholdJobProcessor {
+impl Transfer {
     pub(crate) fn new(
         household: &Arc<Household>,
         storage: &Arc<Storage>,
         enabled: bool,
         parallelism: u32,
     ) -> Self {
-        let inner = InnerProcessor::new(
+        let inner = InnerTransfer::new(
             HouseholdPeerStatus {
                 household: Arc::clone(&household),
             },
@@ -60,7 +61,7 @@ impl HouseholdJobProcessor {
     }
 }
 
-impl JobProcessor for HouseholdJobProcessor {
+impl JobProcessor for Transfer {
     async fn process(
         &self,
         arena: Arena,
@@ -115,7 +116,7 @@ impl GetPeerStatus for HouseholdPeerStatus {
 /// It is kept separate from `HouseholdJobProcessor` so it can be
 /// unit-tested without having to worry about network connections and
 /// storage.
-struct InnerProcessor<C: GetPeerStatus> {
+struct InnerTransfer<C: GetPeerStatus> {
     limiter: Semaphore,
 
     peer_status: C,
@@ -132,7 +133,7 @@ struct InnerProcessor<C: GetPeerStatus> {
     _enabled_rx: watch::Receiver<Option<CancellationToken>>,
 }
 
-impl<C: GetPeerStatus> InnerProcessor<C> {
+impl<C: GetPeerStatus> InnerTransfer<C> {
     /// Create a new processor.
     ///
     /// `parallelism` limits the number of downloads that can run at
@@ -481,7 +482,7 @@ mod tests {
     }
 
     struct Fixture {
-        processor: Arc<InnerProcessor<FakePeerStatus>>,
+        processor: Arc<InnerTransfer<FakePeerStatus>>,
         peer_status: FakePeerStatus,
         notif_rx: broadcast::Receiver<TransferNotification>,
     }
@@ -494,7 +495,7 @@ mod tests {
         fn setup_with_enabled(enabled: bool, parallelism: u32) -> Self {
             let _ = env_logger::try_init();
             let peer_status = FakePeerStatus::new();
-            let processor = InnerProcessor::new(peer_status.clone(), enabled, parallelism);
+            let processor = InnerTransfer::new(peer_status.clone(), enabled, parallelism);
             let notif_rx = processor.subscribe();
             Self {
                 processor,
