@@ -2,7 +2,6 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 use console::Term;
 use output::OutputMode;
-use realize_core::rpc::control::client;
 use realize_core::utils::logging;
 use std::path::PathBuf;
 use tokio::task::LocalSet;
@@ -11,12 +10,15 @@ use crate::output::Output;
 
 mod arena_cmd;
 mod attr_cmd;
-mod transfer_cmd;
+mod client;
 mod display;
 mod output;
 mod peer_cmd;
 #[cfg(test)]
 mod testing;
+mod tracker;
+mod transfer_cmd;
+mod types;
 
 /// Command-line tool for controlling a running instance of realize-daemon
 #[derive(Parser, Debug)]

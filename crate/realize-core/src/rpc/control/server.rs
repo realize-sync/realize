@@ -403,7 +403,8 @@ fn parse_peer(reader: capnp::text::Reader<'_>) -> Result<Peer, capnp::Error> {
 mod tests {
     use super::*;
     use crate::consensus::types::{JobAction, JobProgress, TransferNotification};
-    use crate::rpc::control::client::{self, TransferUpdates, TxTransferSubscriber};
+    use crate::rpc::control::client;
+    use crate::rpc::control::convert;
     use crate::rpc::testing::{self, HouseholdFixture};
     use crate::rpc::{Household, PeerStatus, result_capnp};
     use assert_fs::TempDir;
@@ -418,6 +419,59 @@ mod tests {
     use tokio::sync::mpsc;
     use tokio::task::LocalSet;
     use tokio_util::sync::CancellationToken;
+
+    #[derive(Clone, PartialEq, Debug)]
+    enum TransferUpdates {
+        Reset(usize),
+        Notify(TransferNotification),
+    }
+
+    struct TxTransferSubscriber {
+        tx: mpsc::Sender<TransferUpdates>,
+    }
+
+    impl TxTransferSubscriber {
+        fn new(tx: mpsc::Sender<TransferUpdates>) -> Self {
+            Self { tx }
+        }
+
+        fn as_client(self) -> control_capnp::transfer::subscriber::Client {
+            capnp_rpc::new_client(self)
+        }
+    }
+
+    impl control_capnp::transfer::subscriber::Server for TxTransferSubscriber {
+        fn reset(
+            self: Rc<Self>,
+            params: control_capnp::transfer::subscriber::ResetParams,
+        ) -> Promise<(), capnp::Error> {
+            let tx = self.tx.clone();
+            Promise::from_future(async move {
+                let job_list = params.get().and_then(|p| p.get_jobs())?;
+                tx.send(TransferUpdates::Reset(job_list.len() as usize))
+                    .await
+                    .map_err(|_| capnp::Error::failed("channel closed".to_string()))?;
+
+                Ok(())
+            })
+        }
+
+        fn notify(
+            self: Rc<Self>,
+            params: control_capnp::transfer::subscriber::NotifyParams,
+        ) -> Promise<(), capnp::Error> {
+            let tx = self.tx.clone();
+            Promise::from_future(async move {
+                let reader = params.get().and_then(|p| p.get_notification())?;
+                let n = convert::parse_notification(reader)?;
+                tx.send(TransferUpdates::Notify(n))
+                    .await
+                    .map_err(|_| capnp::Error::failed("channel closed".to_string()))?;
+
+                Ok(())
+            })
+        }
+    }
 
     struct Fixture {
         inner: HouseholdFixture,
@@ -500,7 +554,7 @@ mod tests {
 
                 // Wait for the initial set of jobs (empty)
                 assert_eq!(
-                    TransferUpdates::Reset(vec![]),
+                    TransferUpdates::Reset(0),
                     tokio::time::timeout(Duration::from_secs(3), rx.recv())
                         .await?
                         .unwrap()

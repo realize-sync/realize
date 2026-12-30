@@ -1,8 +1,7 @@
 use super::display::TransferDisplay;
+use crate::client::{self, TransferUpdates};
 use crate::output::{Output, OutputMode};
 use anyhow::Result;
-use realize_core::rpc::control::client;
-use realize_core::rpc::control::client::TransferUpdates;
 use realize_core::rpc::control::control_capnp;
 use tokio::signal::ctrl_c;
 use tokio::sync::mpsc;

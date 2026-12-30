@@ -1,10 +1,10 @@
-use crate::output::Output;
-
 use super::output::{self, MessageType, OutputMode};
+use crate::client::TransferUpdates;
+use crate::output::Output;
+use crate::tracker::{JobInfo, JobInfoTracker};
+use crate::types::TransferNotification;
 use indicatif::{HumanBytes, MultiProgress, ProgressBar, ProgressDrawTarget};
-use realize_core::consensus::tracker::{JobInfo, JobInfoTracker};
-use realize_core::consensus::types::{TransferNotification, JobAction, JobProgress};
-use realize_core::rpc::control::client::TransferUpdates;
+use realize_core::consensus::types::{JobAction, JobProgress};
 use realize_storage::{Job, JobId};
 use realize_types::Arena;
 use std::collections::HashMap;

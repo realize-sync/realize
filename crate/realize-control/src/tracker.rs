@@ -1,4 +1,5 @@
-use super::types::{TransferNotification, JobAction, JobProgress};
+use crate::types::TransferNotification;
+use realize_core::consensus::types::{JobAction, JobProgress};
 use realize_storage::{Job, JobId};
 use realize_types::Arena;
 use std::collections::{HashMap, hash_map::IntoValues};

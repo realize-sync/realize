@@ -1,13 +1,16 @@
-use std::sync::Arc;
-
 use super::control_capnp;
 use super::control_capnp::transfer_notification;
-use crate::consensus::tracker::JobInfo;
 use crate::consensus::types::{JobAction, JobProgress, TransferNotification};
-use realize_storage::{Job, JobId};
+use realize_storage::Job;
+use std::sync::Arc;
+
+#[cfg(test)]
+use realize_storage::JobId;
+#[cfg(test)]
 use realize_types::{Arena, Hash, Path};
 
 /// Convert capnp TransferNotification to rust.
+#[cfg(test)]
 pub(crate) fn parse_notification(
     reader: transfer_notification::Reader<'_>,
 ) -> Result<TransferNotification, capnp::Error> {
@@ -22,7 +25,7 @@ pub(crate) fn parse_notification(
             Ok(TransferNotification::New {
                 arena,
                 job_id,
-                job: std::sync::Arc::new(job),
+                job: Arc::new(job),
             })
         }
         transfer_notification::Which::Start(_) => Ok(TransferNotification::Start { arena, job_id }),
@@ -98,21 +101,6 @@ pub(crate) fn fill_notification(
     }
 }
 
-/// Convert rust JobInfo to capnp.
-#[allow(dead_code)]
-pub(crate) fn fill_job_info(source: &JobInfo, mut dest: control_capnp::job_info::Builder<'_>) {
-    dest.set_arena(&source.arena.as_str());
-    dest.set_id(source.id.as_u64());
-    fill_job(&source.job, dest.reborrow().init_job());
-    fill_progress(&source.progress, dest.reborrow().init_progress());
-    dest.set_action(to_capnp_action(source.action.as_ref()));
-    if let Some((current, total)) = source.byte_progress {
-        let mut byte_progress = dest.init_byte_progress();
-        byte_progress.set_current(current);
-        byte_progress.set_total(total);
-    }
-}
-
 fn fill_job(job: &Arc<Job>, mut builder: control_capnp::job::Builder<'_>) {
     builder.set_path(job.path().as_str());
     builder.set_hash(&job.hash().0);
@@ -157,37 +145,7 @@ fn to_capnp_action(action: Option<&JobAction>) -> control_capnp::JobAction {
     }
 }
 
-/// Convert capnp JobInfo to rust.
-pub(crate) fn parse_job_info(
-    reader: control_capnp::job_info::Reader<'_>,
-) -> Result<JobInfo, capnp::Error> {
-    let arena = parse_arena(reader.get_arena()?)?;
-    let id = JobId(reader.get_id());
-    let job_reader = reader.get_job()?;
-    let job = parse_job(job_reader)?;
-    let progress_reader = reader.get_progress()?;
-    let progress = parse_progress(progress_reader)?;
-    let action = parse_action(reader.get_action()?)?;
-    let byte_progress = if reader.has_byte_progress() {
-        let byte_progress_reader = reader.get_byte_progress()?;
-        Some((
-            byte_progress_reader.get_current(),
-            byte_progress_reader.get_total(),
-        ))
-    } else {
-        None
-    };
-
-    Ok(JobInfo {
-        arena,
-        id,
-        job: std::sync::Arc::new(job),
-        progress,
-        action,
-        byte_progress,
-    })
-}
-
+#[cfg(test)]
 fn parse_job(job_reader: control_capnp::job::Reader<'_>) -> Result<Job, capnp::Error> {
     let path = parse_path(job_reader.get_path()?)?;
     let hash = parse_hash(job_reader.get_hash()?)?;
@@ -195,6 +153,7 @@ fn parse_job(job_reader: control_capnp::job::Reader<'_>) -> Result<Job, capnp::E
     Ok(Job::Download(path, hash))
 }
 
+#[cfg(test)]
 fn parse_progress(
     progress_reader: control_capnp::job_progress::Reader<'_>,
 ) -> Result<JobProgress, capnp::Error> {
@@ -212,6 +171,7 @@ fn parse_progress(
     }
 }
 
+#[cfg(test)]
 fn parse_action(action: control_capnp::JobAction) -> Result<Option<JobAction>, capnp::Error> {
     match action {
         control_capnp::JobAction::None => Ok(None),
@@ -221,14 +181,17 @@ fn parse_action(action: control_capnp::JobAction) -> Result<Option<JobAction>, c
     }
 }
 
+#[cfg(test)]
 fn parse_arena(reader: capnp::text::Reader<'_>) -> Result<Arena, capnp::Error> {
     Ok(Arena::from(reader.to_str()?))
 }
 
+#[cfg(test)]
 fn parse_path(reader: capnp::text::Reader<'_>) -> Result<Path, capnp::Error> {
     Path::parse(reader.to_str()?).map_err(|e| capnp::Error::failed(e.to_string()))
 }
 
+#[cfg(test)]
 fn parse_hash(hash: &[u8]) -> Result<Hash, capnp::Error> {
     let hash: [u8; 32] = hash
         .try_into()
@@ -253,7 +216,7 @@ mod tests {
         TransferNotification::New {
             arena,
             job_id,
-            job: std::sync::Arc::new(job),
+            job: Arc::new(job),
         }
     }
 
@@ -403,112 +366,5 @@ mod tests {
 
         // Compare
         assert_eq!(original, parsed);
-    }
-
-    fn create_test_job_info() -> JobInfo {
-        let arena = Arena::from("test-arena");
-        let id = JobId(123);
-        let path = Path::parse("test/file.txt").unwrap();
-        let hash = Hash([0x42; 32]);
-        let job = Job::Download(path, hash);
-
-        JobInfo {
-            arena,
-            id,
-            job: std::sync::Arc::new(job),
-            progress: JobProgress::Running,
-            action: Some(JobAction::Download),
-            byte_progress: Some((42, 100)),
-        }
-    }
-
-    fn job_info_round_trip_test(original: JobInfo) {
-        // Convert to capnp
-        let mut message = Builder::new_default();
-        let mut builder = message.init_root::<control_capnp::job_info::Builder>();
-        fill_job_info(&original, builder.reborrow());
-
-        // Convert back to rust
-        let msg_reader = message.into_reader();
-        let reader = msg_reader
-            .get_root::<control_capnp::job_info::Reader>()
-            .unwrap();
-        let parsed = parse_job_info(reader).unwrap();
-
-        // Compare
-        assert_eq!(original, parsed);
-    }
-
-    #[test]
-    fn test_parse_job_info_download() {
-        job_info_round_trip_test(create_test_job_info());
-    }
-
-    #[test]
-    fn test_parse_job_info_all_progress_states() {
-        let arena = Arena::from("test-arena");
-        let id = JobId(123);
-        let path = Path::parse("test/file.txt").unwrap();
-        let hash = Hash([0x42; 32]);
-        let job = Job::Download(path, hash);
-
-        for progress in [
-            JobProgress::Pending,
-            JobProgress::Running,
-            JobProgress::Done,
-            JobProgress::Abandoned,
-            JobProgress::Cancelled,
-            JobProgress::Failed("Test error".to_string()),
-        ] {
-            let job_info = JobInfo {
-                arena,
-                id,
-                job: std::sync::Arc::new(job.clone()),
-                progress,
-                action: Some(JobAction::Download),
-                byte_progress: Some((42, 100)),
-            };
-            job_info_round_trip_test(job_info);
-        }
-    }
-
-    #[test]
-    fn test_parse_job_info_all_actions() {
-        let arena = Arena::from("test-arena");
-        let id = JobId(123);
-        let path = Path::parse("test/file.txt").unwrap();
-        let hash = Hash([0x42; 32]);
-        let job = Job::Download(path, hash);
-
-        for action in [JobAction::Download, JobAction::Verify, JobAction::Repair] {
-            let job_info = JobInfo {
-                arena,
-                id,
-                job: std::sync::Arc::new(job.clone()),
-                progress: JobProgress::Running,
-                action: Some(action),
-                byte_progress: Some((42, 100)),
-            };
-            job_info_round_trip_test(job_info);
-        }
-    }
-
-    #[test]
-    fn test_parse_job_info_no_action() {
-        let arena = Arena::from("test-arena");
-        let id = JobId(123);
-        let path = Path::parse("test/file.txt").unwrap();
-        let hash = Hash([0x42; 32]);
-        let job = Job::Download(path, hash);
-
-        let job_info = JobInfo {
-            arena,
-            id,
-            job: std::sync::Arc::new(job),
-            progress: JobProgress::Pending,
-            action: None,
-            byte_progress: None,
-        };
-        job_info_round_trip_test(job_info);
     }
 }
