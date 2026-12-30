@@ -3,7 +3,7 @@ use std::sync::Arc;
 use super::control_capnp;
 use super::control_capnp::transfer_notification;
 use crate::consensus::tracker::JobInfo;
-use crate::consensus::types::{TransferNotification, JobAction, JobProgress};
+use crate::consensus::types::{JobAction, JobProgress, TransferNotification};
 use realize_storage::{Job, JobId};
 use realize_types::{Arena, Hash, Path};
 
@@ -62,6 +62,7 @@ pub(crate) fn parse_notification(
 }
 
 /// Convert rust TransferNotification to capnp.
+#[allow(dead_code)]
 pub(crate) fn fill_notification(
     source: TransferNotification,
     mut dest: transfer_notification::Builder<'_>,
@@ -98,6 +99,7 @@ pub(crate) fn fill_notification(
 }
 
 /// Convert rust JobInfo to capnp.
+#[allow(dead_code)]
 pub(crate) fn fill_job_info(source: &JobInfo, mut dest: control_capnp::job_info::Builder<'_>) {
     dest.set_arena(&source.arena.as_str());
     dest.set_id(source.id.as_u64());

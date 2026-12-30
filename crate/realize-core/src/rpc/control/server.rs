@@ -2,46 +2,31 @@
 #![allow(refining_impl_trait)] // for capnp-rpc
 
 use super::control_capnp;
-use super::control_capnp::transfer::{
-    self, AllJobsParams, AllJobsResults, IsRunningParams, IsRunningResults, ShutdownParams,
-    ShutdownResults, StartParams, StartResults, SubscribeParams, SubscribeResults,
-};
 use super::control_capnp::control::{
-    self, TransferParams, TransferResults, CreateArenaParams, CreateArenaResults, DisconnectParams,
-    DisconnectResults, GetAttrParams, GetAttrResults, KeepConnectedParams, KeepConnectedResults,
-    ListAttrParams, ListAttrResults, ListPeersParams, ListPeersResults, RemoveArenaParams,
-    RemoveArenaResults, SetAttrParams, SetAttrResults,
+    self, CreateArenaParams, CreateArenaResults, DisconnectParams, DisconnectResults,
+    GetAttrParams, GetAttrResults, KeepConnectedParams, KeepConnectedResults, ListAttrParams,
+    ListAttrResults, ListPeersParams, ListPeersResults, RemoveArenaParams, RemoveArenaResults,
+    SetAttrParams, SetAttrResults, TransferParams, TransferResults,
 };
-use super::convert;
-use crate::consensus::transfer::{Transfer, JobHandler};
+use crate::rpc::control::control_capnp::transfer;
 use crate::rpc::{Household, household::ConnectionStatus};
 use capnp::capability::Promise;
 use realize_storage::{SanityCheck, Storage, StorageError};
 use realize_types::{Arena, Hash, Path, Peer};
-use std::cell::RefCell;
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::rc::Rc;
 use std::sync::Arc;
 
 #[derive(Clone)]
-pub(crate) struct ControlServer<H: JobHandler + 'static> {
+pub(crate) struct ControlServer {
     storage: Arc<Storage>,
-    transfer: Rc<RefCell<Transfer<H>>>,
     household: Arc<Household>,
 }
 
-impl<H: JobHandler + 'static> ControlServer<H> {
-    pub(crate) fn new(
-        storage: Arc<Storage>,
-        transfer: Transfer<H>,
-        household: Arc<Household>,
-    ) -> ControlServer<H> {
-        Self {
-            storage,
-            transfer: Rc::new(RefCell::new(transfer)),
-            household,
-        }
+impl ControlServer {
+    pub(crate) fn new(storage: Arc<Storage>, household: Arc<Household>) -> ControlServer {
+        Self { storage, household }
     }
 
     pub(crate) fn into_client(self) -> control::Client {
@@ -49,7 +34,7 @@ impl<H: JobHandler + 'static> ControlServer<H> {
     }
 }
 
-impl<H: JobHandler + 'static> control::Server for ControlServer<H> {
+impl control::Server for ControlServer {
     fn transfer(
         self: Rc<Self>,
         _: TransferParams,
@@ -57,9 +42,7 @@ impl<H: JobHandler + 'static> control::Server for ControlServer<H> {
     ) -> Promise<(), capnp::Error> {
         results
             .get()
-            .set_transfer(capnp_rpc::new_client(TransferServer {
-                transfer: self.transfer.clone(),
-            }));
+            .set_transfer(capnp_rpc::new_client(TransferServer {}));
 
         Promise::ok(())
     }
@@ -342,130 +325,48 @@ fn fill_issue(
 }
 
 #[derive(Clone)]
-struct TransferServer<H: JobHandler + 'static> {
-    transfer: Rc<RefCell<Transfer<H>>>,
-}
+struct TransferServer {}
 
-impl<H: JobHandler + 'static> transfer::Server for TransferServer<H> {
+impl transfer::Server for TransferServer {
     fn subscribe(
         self: Rc<Self>,
-        params: SubscribeParams,
-        _: SubscribeResults,
+        _: transfer::SubscribeParams,
+        _: transfer::SubscribeResults,
     ) -> Promise<(), capnp::Error> {
-        let mut rx = self.transfer.borrow().subscribe();
-        let transfer = self.transfer.clone();
-
-        Promise::from_future(async move {
-            let subscriber = params.get()?.get_subscriber()?;
-
-            // First send an initial set of jobs.
-            send_active_jobs(&transfer, &subscriber).await?;
-
-            // Forward notifications from tx to the subscriber in the
-            // background.
-            //
-            // This task remains as long as sending to the subscriber
-            // succeeds and the channel hasn't been closed.
-            tokio::task::spawn_local(async move {
-                use tokio::sync::broadcast::error::RecvError;
-
-                loop {
-                    match rx.recv().await {
-                        Ok(notification) => {
-                            let mut request = subscriber.notify_request();
-                            convert::fill_notification(
-                                notification,
-                                request.get().init_notification(),
-                            );
-                            if request.send().await.is_err() {
-                                return;
-                            }
-                        }
-                        Err(RecvError::Closed) => {
-                            return;
-                        }
-                        Err(RecvError::Lagged(_)) => {
-                            // Relieve some pressure on the channel by
-                            // dropping events in the queue. The client
-                            // rely on the set of active jobs to catch up.
-                            rx.resubscribe();
-                            if send_active_jobs(&transfer, &subscriber).await.is_err() {
-                                return;
-                            }
-                        }
-                    };
-                }
-            });
-
-            Ok::<_, capnp::Error>(())
-        })
+        Promise::err(capnp::Error::failed("todo".to_string()))
     }
 
-    fn start(self: Rc<Self>, _: StartParams, _: StartResults) -> Promise<(), capnp::Error> {
-        self.transfer.borrow_mut().start();
-
-        Promise::ok(())
+    fn start(
+        self: Rc<Self>,
+        _: transfer::StartParams,
+        _: transfer::StartResults,
+    ) -> Promise<(), capnp::Error> {
+        Promise::err(capnp::Error::failed("todo".to_string()))
     }
 
     fn shutdown(
         self: Rc<Self>,
-        _: ShutdownParams,
-        _: ShutdownResults,
+        _: transfer::ShutdownParams,
+        _: transfer::ShutdownResults,
     ) -> Promise<(), capnp::Error> {
-        self.transfer.borrow_mut().shutdown();
-
-        Promise::ok(())
+        Promise::err(capnp::Error::failed("todo".to_string()))
     }
 
     fn is_running(
         self: Rc<Self>,
-        _: IsRunningParams,
-        mut results: IsRunningResults,
+        _: transfer::IsRunningParams,
+        _: transfer::IsRunningResults,
     ) -> Promise<(), capnp::Error> {
-        results
-            .get()
-            .set_running(self.transfer.borrow().is_running());
-
-        Promise::ok(())
+        Promise::err(capnp::Error::failed("todo".to_string()))
     }
 
     fn all_jobs(
         self: Rc<Self>,
-        _: AllJobsParams,
-        mut results: AllJobsResults,
+        _: transfer::AllJobsParams,
+        _: transfer::AllJobsResults,
     ) -> Promise<(), capnp::Error> {
-        let transfer = self.transfer.clone();
-        Promise::from_future(async move {
-            let all_jobs = transfer
-                .borrow()
-                .all_jobs()
-                .await
-                .map_err(|e| capnp::Error::failed(e.to_string()))?;
-
-            let mut job_list = results.get().init_jobs(all_jobs.len() as u32);
-            for (i, job_info) in all_jobs.into_iter().enumerate() {
-                convert::fill_job_info(&job_info, job_list.reborrow().get(i as u32));
-            }
-
-            Ok(())
-        })
+        Promise::err(capnp::Error::failed("todo".to_string()))
     }
-}
-
-async fn send_active_jobs<H: JobHandler + 'static>(
-    transfer: &Rc<RefCell<Transfer<H>>>,
-    subscriber: &control_capnp::transfer::subscriber::Client,
-) -> Result<(), capnp::Error> {
-    let jobs = transfer.borrow().active_jobs().await;
-
-    let mut request = subscriber.reset_request();
-    let mut builder = request.get().init_jobs(jobs.len() as u32);
-    for (i, job_info) in jobs.into_iter().enumerate() {
-        convert::fill_job_info(&job_info, builder.reborrow().get(i as u32));
-    }
-    request.send().await?;
-
-    Ok(())
 }
 
 /// Straightforward conversion from storage error to capnp error
@@ -501,17 +402,14 @@ fn parse_peer(reader: capnp::text::Reader<'_>) -> Result<Peer, capnp::Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::consensus::transfer::{JobHandler, JobHandlerImpl};
-    use crate::consensus::jobs::JobError;
-    use crate::consensus::progress::{ByteCountProgress, TxByteCountProgress};
-    use crate::consensus::types::{TransferNotification, JobAction, JobProgress};
+    use crate::consensus::types::{JobAction, JobProgress, TransferNotification};
     use crate::rpc::control::client::{self, TransferUpdates, TxTransferSubscriber};
     use crate::rpc::testing::{self, HouseholdFixture};
     use crate::rpc::{Household, PeerStatus, result_capnp};
     use assert_fs::TempDir;
     use assert_fs::prelude::PathChild;
     use realize_network::unixsocket;
-    use realize_storage::{Job, JobId, JobStatus, Mark, Notification};
+    use realize_storage::{Job, JobId, Mark, Notification};
     use realize_types::{Peer, UnixTime};
     use std::collections::BTreeSet;
     use std::path::PathBuf;
@@ -525,67 +423,6 @@ mod tests {
         inner: HouseholdFixture,
         tempdir: TempDir,
         shutdown: CancellationToken,
-    }
-
-    /// A fake JobHandler for testing different job outcomes through RPC
-    #[derive(Clone)]
-    struct FakeJobHandler {
-        result_fn: Arc<dyn Fn() -> Result<JobStatus, JobError> + Send + Sync>,
-        should_send_progress: bool,
-        barrier: Option<Arc<Barrier>>,
-    }
-
-    impl FakeJobHandler {
-        fn new<F>(result_fn: F) -> Self
-        where
-            F: Fn() -> Result<JobStatus, JobError> + Send + Sync + 'static,
-        {
-            Self {
-                result_fn: Arc::new(result_fn),
-                should_send_progress: false,
-                barrier: None,
-            }
-        }
-
-        fn with_progress(mut self, should_send: bool) -> Self {
-            self.should_send_progress = should_send;
-            self
-        }
-
-        fn with_barrier(mut self, barrier: &Arc<Barrier>) -> Self {
-            self.barrier = Some(Arc::clone(barrier));
-
-            self
-        }
-    }
-
-    impl JobHandler for FakeJobHandler {
-        async fn run(
-            &self,
-            _arena: Arena,
-            _job_id: JobId,
-            _job: &Arc<realize_storage::Job>,
-            progress: &mut TxByteCountProgress,
-            shutdown: CancellationToken,
-        ) -> Result<JobStatus, JobError> {
-            if shutdown.is_cancelled() {
-                return Ok(JobStatus::Cancelled);
-            }
-
-            if self.should_send_progress {
-                progress.update_action(JobAction::Download);
-            }
-            if let Some(barrier) = &self.barrier {
-                barrier.wait().await;
-            }
-            if self.should_send_progress {
-                progress.update(50, 100);
-                progress.update(100, 100);
-            }
-
-            // Return the configured result
-            (self.result_fn)()
-        }
     }
 
     impl Fixture {
@@ -602,16 +439,14 @@ mod tests {
             })
         }
 
-        async fn bind_server<H: JobHandler + 'static>(
+        async fn bind_server(
             &self,
             local: &LocalSet,
             peer: Peer,
             household: Arc<Household>,
-            handler: H,
         ) -> anyhow::Result<PathBuf> {
             let storage = self.inner.storage(peer)?;
-            let transfer = Transfer::with_handler(Arc::clone(storage), household.clone(), handler);
-            let server = ControlServer::new(Arc::clone(storage), transfer, household);
+            let server = ControlServer::new(Arc::clone(storage), household);
 
             let sockpath = self
                 .tempdir
@@ -640,10 +475,7 @@ mod tests {
         let household = fixture.inner.create_household(&local, peer)?;
 
         // Create a fake job handler that succeeds
-        let handler = FakeJobHandler::new(|| Ok(JobStatus::Done)).with_progress(true);
-        let sockpath = fixture
-            .bind_server(&local, peer, household, handler)
-            .await?;
+        let sockpath = fixture.bind_server(&local, peer, household).await?;
 
         local
             .run_until(async move {
@@ -795,10 +627,7 @@ mod tests {
 
         // Create a fake job handler that succeeds
         let barrier = Arc::new(Barrier::new(2));
-        let handler = FakeJobHandler::new(|| Ok(JobStatus::Done)).with_barrier(&barrier);
-        let sockpath = fixture
-            .bind_server(&local, peer, household, handler)
-            .await?;
+        let sockpath = fixture.bind_server(&local, peer, household).await?;
 
         local
             .run_until(async move {
@@ -900,10 +729,7 @@ mod tests {
         let household = fixture.inner.create_household(&local, peer)?;
 
         // Create a fake job handler that never succeeds
-        let handler = FakeJobHandler::new(|| Ok(JobStatus::NoPeers));
-        let sockpath = fixture
-            .bind_server(&local, peer, household, handler)
-            .await?;
+        let sockpath = fixture.bind_server(&local, peer, household).await?;
 
         local
             .run_until(async move {
@@ -1001,10 +827,7 @@ mod tests {
 
                 testing::connect(&household_a, b).await?;
 
-                let handler = FakeJobHandler::new(|| Ok(JobStatus::Done));
-                let sockpath = fixture
-                    .bind_server(&local, a, household_a.clone(), handler)
-                    .await?;
+                let sockpath = fixture.bind_server(&local, a, household_a.clone()).await?;
 
                 local
                     .run_until(async move {
@@ -1113,10 +936,7 @@ mod tests {
 
                 testing::connect(&household_a, b).await?;
 
-                let handler = FakeJobHandler::new(|| Ok(JobStatus::Done));
-                let sockpath = fixture
-                    .bind_server(&local, a, household_a.clone(), handler)
-                    .await?;
+                let sockpath = fixture.bind_server(&local, a, household_a.clone()).await?;
                 local
                     .run_until(async move {
                         let control: control::Client = unixsocket::connect(&sockpath).await?;
@@ -1224,11 +1044,7 @@ mod tests {
 
                 testing::connect(&household_a, b).await?;
 
-                // Create a fake job handler
-                let handler = FakeJobHandler::new(|| Ok(JobStatus::Done));
-                let sockpath = fixture
-                    .bind_server(&local, a, household_a.clone(), handler)
-                    .await?;
+                let sockpath = fixture.bind_server(&local, a, household_a.clone()).await?;
 
                 local
                     .run_until(async move {
@@ -1301,14 +1117,7 @@ mod tests {
         let local = LocalSet::new();
         let household = fixture.inner.create_household(&local, peer)?;
         let storage = fixture.inner.storage(peer)?;
-        let sockpath = fixture
-            .bind_server(
-                &local,
-                peer,
-                household.clone(),
-                JobHandlerImpl::new(storage, &household),
-            )
-            .await?;
+        let sockpath = fixture.bind_server(&local, peer, household.clone()).await?;
         local
             .run_until(async move {
                 let control: control::Client = unixsocket::connect(&sockpath).await?;
@@ -1343,14 +1152,7 @@ mod tests {
         let local = LocalSet::new();
         let household = fixture.inner.create_household(&local, peer)?;
         let storage = fixture.inner.storage(peer)?;
-        let sockpath = fixture
-            .bind_server(
-                &local,
-                peer,
-                household.clone(),
-                JobHandlerImpl::new(storage, &household),
-            )
-            .await?;
+        let sockpath = fixture.bind_server(&local, peer, household.clone()).await?;
         local
             .run_until(async move {
                 let control: control::Client = unixsocket::connect(&sockpath).await?;
@@ -1401,14 +1203,7 @@ mod tests {
         let datadir = fixture.inner.arena_root(peer).to_path_buf();
         let household = fixture.inner.create_household(&local, peer)?;
         let storage = fixture.inner.storage(peer)?;
-        let sockpath = fixture
-            .bind_server(
-                &local,
-                peer,
-                household.clone(),
-                JobHandlerImpl::new(storage, &household),
-            )
-            .await?;
+        let sockpath = fixture.bind_server(&local, peer, household.clone()).await?;
         local
             .run_until(async move {
                 let control: control::Client = unixsocket::connect(&sockpath).await?;
@@ -1448,15 +1243,7 @@ mod tests {
         let peer = HouseholdFixture::a();
         let local = LocalSet::new();
         let household = fixture.inner.create_household(&local, peer)?;
-        let storage = fixture.inner.storage(peer)?;
-        let sockpath = fixture
-            .bind_server(
-                &local,
-                peer,
-                household.clone(),
-                JobHandlerImpl::new(storage, &household),
-            )
-            .await?;
+        let sockpath = fixture.bind_server(&local, peer, household.clone()).await?;
 
         local
             .run_until(async move {
@@ -1499,14 +1286,7 @@ mod tests {
         let local = LocalSet::new();
         let household = fixture.inner.create_household(&local, peer)?;
         let storage = fixture.inner.storage(peer)?;
-        let sockpath = fixture
-            .bind_server(
-                &local,
-                peer,
-                household.clone(),
-                JobHandlerImpl::new(storage, &household),
-            )
-            .await?;
+        let sockpath = fixture.bind_server(&local, peer, household.clone()).await?;
 
         local
             .run_until(async move {
@@ -1545,14 +1325,7 @@ mod tests {
         let local = LocalSet::new();
         let household = fixture.inner.create_household(&local, peer)?;
         let storage = fixture.inner.storage(peer)?;
-        let sockpath = fixture
-            .bind_server(
-                &local,
-                peer,
-                household.clone(),
-                JobHandlerImpl::new(storage, &household),
-            )
-            .await?;
+        let sockpath = fixture.bind_server(&local, peer, household.clone()).await?;
 
         local
             .run_until(async move {
@@ -1588,15 +1361,7 @@ mod tests {
         let peer = HouseholdFixture::a();
         let local = LocalSet::new();
         let household = fixture.inner.create_household(&local, peer)?;
-        let storage = fixture.inner.storage(peer)?;
-        let sockpath = fixture
-            .bind_server(
-                &local,
-                peer,
-                household.clone(),
-                JobHandlerImpl::new(storage, &household),
-            )
-            .await?;
+        let sockpath = fixture.bind_server(&local, peer, household.clone()).await?;
 
         local
             .run_until(async move {
@@ -1651,15 +1416,7 @@ mod tests {
         let peer = HouseholdFixture::a();
         let local = LocalSet::new();
         let household = fixture.inner.create_household(&local, peer)?;
-        let storage = fixture.inner.storage(peer)?;
-        let sockpath = fixture
-            .bind_server(
-                &local,
-                peer,
-                household.clone(),
-                JobHandlerImpl::new(storage, &household),
-            )
-            .await?;
+        let sockpath = fixture.bind_server(&local, peer, household.clone()).await?;
 
         local
             .run_until(async move {
@@ -1681,15 +1438,7 @@ mod tests {
         let peer = HouseholdFixture::a();
         let local = LocalSet::new();
         let household = fixture.inner.create_household(&local, peer)?;
-        let storage = fixture.inner.storage(peer)?;
-        let sockpath = fixture
-            .bind_server(
-                &local,
-                peer,
-                household.clone(),
-                JobHandlerImpl::new(storage, &household),
-            )
-            .await?;
+        let sockpath = fixture.bind_server(&local, peer, household.clone()).await?;
 
         local
             .run_until(async move {

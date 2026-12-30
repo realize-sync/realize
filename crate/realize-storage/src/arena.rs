@@ -2,7 +2,6 @@ use crate::arena::types::StorageJob;
 use crate::config::{self, HumanDuration};
 use crate::{DynJobProcessor, JobStatus, StorageError};
 use db::ArenaDatabase;
-use engine::Engine;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 use tokio::sync::watch;
@@ -37,7 +36,6 @@ mod xattr;
 /// Gives access to arena-specific stores and functions.
 pub(crate) struct ArenaStorage {
     pub(crate) db: Arc<ArenaDatabase>,
-    pub(crate) engine: Arc<Engine>,
     shutdown: CancellationToken,
     tasks: TaskTracker,
 
@@ -85,8 +83,6 @@ impl ArenaStorage {
             async move { blob::mark_accessed_loop(db, Duration::from_millis(500), shutdown).await }
         });
 
-        let engine = Engine::new(Arc::clone(&db), job_retry_strategy);
-
         tasks.spawn({
             let nextengine =
                 nextengine::NextEngine::new(&db, job_retry_strategy, move |db, jobid, job| {
@@ -123,7 +119,6 @@ impl ArenaStorage {
 
         Ok(ArenaStorage {
             db,
-            engine,
             tasks,
             shutdown,
             _drop_guard: drop_guard,

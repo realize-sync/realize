@@ -1,4 +1,3 @@
-use crate::consensus::transfer::Transfer;
 use crate::rpc::testing::{self, HouseholdFixture};
 use realize_storage::utils::hash;
 use realize_storage::{CacheStatus, FileRealm, Mark, Version};
@@ -16,7 +15,7 @@ async fn file_drop() -> anyhow::Result<()> {
         .with_two_peers()
         .await?
         .interconnected()
-        .run(async |_household_a, household_b| {
+        .run(async |_household_a, _household_b| {
             let storage_a = fixture.storage(a)?;
             storage_a.set_arena_mark(arena, Mark::Watch).await?;
             let storage_b = fixture.storage(b)?;
@@ -31,9 +30,6 @@ async fn file_drop() -> anyhow::Result<()> {
 
             // write a file to a; it'll get downloaded by b then a's
             // copy will be deleted.
-            let mut transfer = Transfer::new(&storage_b, &household_b);
-            transfer.start();
-
             let content = b"foo!".repeat(2 * 1024 * 1024 / 4); // 2M
             let hash = hash::digest(&content);
 
@@ -87,7 +83,7 @@ async fn link_to_own() -> anyhow::Result<()> {
     fixture
         .with_two_peers()
         .await?
-        .run(async |household_a, household_b| {
+        .run(async |household_a, _household_b| {
             testing::connect(&household_a, b).await?;
 
             for peer in [a, b] {
@@ -123,9 +119,6 @@ async fn link_to_own() -> anyhow::Result<()> {
             cache_b
                 .branch((arena, &Path::parse("work/foo")?), (store_inode, "foo"))
                 .await?;
-
-            let mut transfer = Transfer::new(&storage_b, &household_b);
-            transfer.start();
 
             let store_foo = Path::parse("store/foo")?;
             // B should download and realize store/foo since it's marked owned

@@ -1,16 +1,17 @@
 use super::blob::{BlobReadOperations, Blobs, ReadableOpenBlob, WritableOpenBlob};
 use super::cache::{self, Cache, WritableOpenCache};
-use super::dirty::{Dirty, DirtyReadOperations, ReadableOpenDirty, WritableOpenDirty};
+use super::dirty::WritableOpenDirty;
 use super::history::{History, HistoryReadOperations, ReadableOpenHistory, WritableOpenHistory};
 use super::mark::{MarkReadOperations, ReadableOpenMark, WritableOpenMark};
 use super::peer::{PeersReadOperations, ReadableOpenPeers, WritableOpenPeers};
 use super::settings::{Settings, WritableOpenSettings};
 use super::tree::{ReadableOpenTree, Tree, TreeReadOperations, WritableOpenTree};
 use super::types::{
-    BlobId, BlobTableEntry, CacheTableEntry, FailedJobTableEntry, HistoryTableEntry, JobTableEntry,
-    Layer, MarkTableEntry, PeerTableEntry, QueueTableEntry,
+    BlobId, BlobTableEntry, CacheTableEntry, HistoryTableEntry, JobTableEntry, Layer,
+    MarkTableEntry, PeerTableEntry, QueueTableEntry,
 };
 use crate::StorageError;
+use crate::arena::dirty::Dirty;
 use crate::arena::job::{JobReadOperations, Jobs, ReadableOpenJob, WritableOpenJob};
 use crate::arena::types::SettingsTableEntry;
 use crate::error::SanityCheck;
@@ -131,35 +132,6 @@ pub(crate) const PATHID_RANGE_TABLE: TableDefinition<(), (PathId, PathId)> =
 /// Value: Holder<MarkTableEntry>
 const MARK_TABLE: TableDefinition<PathId, Holder<MarkTableEntry>> = TableDefinition::new("mark");
 
-/// Path marked dirty, indexed by path.
-///
-/// The path can be in the index, in the cache or both.
-///
-/// Each entry in this table has a corresponding entry in DIRTY_LOG_TABLE.
-///
-/// Key: &str (path)
-/// Value: dirty counter (key of DIRTY_LOG_TABLE)
-const DIRTY_TABLE: TableDefinition<PathId, u64> = TableDefinition::new("dirty");
-
-/// Path marked dirty, indexed by an increasing counter.
-///
-/// Key: u64 (increasing counter)
-/// Value: &str (path)
-const DIRTY_LOG_TABLE: TableDefinition<u64, PathId> = TableDefinition::new("dirty_log");
-
-/// Highest counter value for DIRTY_LOG_TABLE.
-///
-/// Can only be cleared if DIRTY_TABLE, DIRTY_LOG_TABLE and JOB_TABLE
-/// are empty and there is no active stream of Jobs.
-const DIRTY_COUNTER_TABLE: TableDefinition<(), u64> = TableDefinition::new("dirty_counter");
-
-/// Stores job failures.
-///
-/// Key: u64 (key of the corresponding DIRTY_LOG_TABLE entry)
-/// Value: FailedJobTableEntry
-const FAILED_JOB_TABLE: TableDefinition<u64, Holder<FailedJobTableEntry>> =
-    TableDefinition::new("failed_job");
-
 /// Stores jobs for dirty paths.
 ///
 /// Key: PathId
@@ -205,6 +177,7 @@ pub(crate) struct ArenaDatabase {
 
 struct Subsystems {
     tree: Tree,
+    #[allow(dead_code)]
     dirty: Dirty,
     jobs: Jobs,
     history: History,
@@ -296,16 +269,12 @@ impl ArenaDatabase {
             txn.open_table(BLOB_TABLE)?;
             let blob_lru_queue_table = txn.open_table(BLOB_LRU_QUEUE_TABLE)?;
             txn.open_table(MARK_TABLE)?;
-            txn.open_table(DIRTY_TABLE)?;
-            let dirty_log_table = txn.open_table(DIRTY_LOG_TABLE)?;
-            txn.open_table(DIRTY_COUNTER_TABLE)?;
-            txn.open_table(FAILED_JOB_TABLE)?;
             txn.open_table(JOB_TABLE)?;
             txn.open_table(LAST_JOB_ID_TABLE)?;
             txn.open_table(PATHID_TO_INODE_TABLE)?;
             txn.open_table(INODE_TO_PATHID_TABLE)?;
 
-            dirty = Dirty::setup(&dirty_log_table)?;
+            dirty = Dirty::new();
             history = History::setup(&history_table)?;
             settings = Settings::setup(&mut settings_table)?;
             uuid = settings.borrow().uuid;
@@ -363,7 +332,7 @@ impl ArenaDatabase {
     }
 
     /// Return handle on the Dirty subsystem.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn dirty(&self) -> &Dirty {
         &self.subsystems.dirty
     }
@@ -743,31 +712,12 @@ impl<'db> ArenaWriteTransaction<'db> {
         ))
     }
 
-    #[allow(dead_code)]
-    #[track_caller]
-    pub(crate) fn read_dirty(&self) -> Result<impl DirtyReadOperations, StorageError> {
-        Ok(ReadableOpenDirty::new(
-            self.inner
-                .open_table(DIRTY_TABLE)
-                .map_err(|e| StorageError::open_table(e, Location::caller()))?,
-            self.inner.open_table(DIRTY_LOG_TABLE)?,
-            self.inner.open_table(FAILED_JOB_TABLE)?,
-        ))
-    }
-
     #[track_caller]
     pub(crate) fn write_dirty(&self) -> Result<WritableOpenDirty<'_>, StorageError> {
         Ok(WritableOpenDirty::new(
             self.tag,
-            &self.before_commit,
-            &self.after_commit,
             &self.subsystems.dirty,
-            self.inner
-                .open_table(DIRTY_TABLE)
-                .map_err(|e| StorageError::open_table(e, Location::caller()))?,
-            self.inner.open_table(DIRTY_LOG_TABLE)?,
-            self.inner.open_table(FAILED_JOB_TABLE)?,
-            self.inner.open_table(DIRTY_COUNTER_TABLE)?,
+            &self.before_commit,
         ))
     }
 
@@ -877,17 +827,6 @@ impl<'db> ArenaReadTransaction<'db> {
                 .open_table(TREE_TABLE)
                 .map_err(|e| StorageError::open_table(e, Location::caller()))?,
             &self.subsystems.tree,
-        ))
-    }
-
-    #[track_caller]
-    pub(crate) fn read_dirty(&self) -> Result<impl DirtyReadOperations, StorageError> {
-        Ok(ReadableOpenDirty::new(
-            self.inner
-                .open_table(DIRTY_TABLE)
-                .map_err(|e| StorageError::open_table(e, Location::caller()))?,
-            self.inner.open_table(DIRTY_LOG_TABLE)?,
-            self.inner.open_table(FAILED_JOB_TABLE)?,
         ))
     }
 
@@ -1069,8 +1008,8 @@ mod tests {
         txn.read_tree()?;
         txn.read_blobs()?;
         txn.read_marks()?;
-        txn.read_dirty()?;
         txn.read_history()?;
+        txn.read_jobs()?;
         txn.inner.open_table(JOB_TABLE)?;
 
         Ok(())

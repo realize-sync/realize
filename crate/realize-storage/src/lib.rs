@@ -1,21 +1,17 @@
 use crate::arena::db::ArenaDatabase;
-use crate::arena::types::StorageJob;
 use crate::config::WatcherConfig;
 use anyhow::Context;
-use arena::engine::Engine;
 use arena::{ArenaStorage, reader, rsync};
 use config::StorageConfig;
-use futures::Stream;
 use futures::future::BoxFuture;
 use global::db::GlobalDatabase;
-use realize_types::{self, Arena, ByteRange, Delta, Path, Peer, Signature};
+use realize_types::{self, Arena, ByteRange, Delta, Path, Peer, Signature, UnixTime};
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock, Weak};
 use tokio::io::{AsyncRead, AsyncSeek};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
-use tokio_stream::{StreamExt, StreamMap};
 use utils::redb_utils;
 
 mod arena;
@@ -33,7 +29,7 @@ pub use arena::notifier::Notification;
 pub use arena::notifier::Progress;
 pub use arena::types::{
     CacheStatus, DirMetadata, FileMetadata, FileRealm, Job, Mark, Metadata, RemoteAvailability,
-    RetryJob, Version,
+    Version,
 };
 pub use error::{SanityCheck, StorageError};
 pub use global::fs::{FileContent, Filesystem, FsLoc};
@@ -320,117 +316,17 @@ impl Storage {
         rsync::diff(&db, path, range, sig).await
     }
 
-    /// Return an infinite stream of jobs.
-    ///
-    /// Return a stream that looks at the dirty paths on the database
-    /// and report jobs that need to be run.
-    ///
-    /// Uninteresting entries in the dirty path tables are deleted, but entries that
-    /// correspond to jobs are left, so that if the process dies, the jobs will be
-    /// returned again.
-    ///
-    /// This stream will wait for as long as necessary for changes on
-    /// the database.
-    ///
-    /// Multiple streams will return the same results, even in the
-    /// same process, as long as no job is marked done or failed.
-    pub fn job_stream(&self) -> impl Stream<Item = (Arena, JobId, Job)> {
-        self.engines()
-            .into_iter()
-            .map(|(arena, engine)| {
-                (
-                    arena,
-                    Box::pin(
-                        engine
-                            .job_stream()
-                            .filter_map(|(job_id, job)| job.into_external().map(|j| (job_id, j))),
-                    ),
-                )
-            })
-            .collect::<StreamMap<Arena, _>>()
-            .map(|(arena, (job_id, job))| (arena, job_id, job))
-    }
-
     /// Return all pending or active jobs.
     ///
     /// The returned set of jobs may include jobs not yet returned by
     /// the job stream.
     pub async fn all_jobs(
         &self,
-    ) -> Result<Vec<(Arena, JobId, Job, Option<RetryJob>)>, StorageError> {
-        let mut ret = vec![];
-        for (arena, engine) in self.engines() {
-            for (jobid, job, retry) in engine.all_jobs().await? {
-                if let StorageJob::External(job) = job {
-                    ret.push((arena, jobid, job, retry));
-                }
-            }
-        }
-
-        Ok(ret)
+    ) -> Result<Vec<(Arena, JobId, Job, u32, Option<UnixTime>)>, StorageError> {
+        todo!();
     }
 
-    /// Tell the engine to retry job missing peers.
-    ///
-    /// This should be called after a new peer has become available.
-    pub fn retry_jobs_missing_peers(&self) {
-        for (_, engine) in self.engines() {
-            engine.retry_jobs_missing_peers();
-        }
-    }
-
-    /// Report the result of processing a job returned by the job stream.
-    ///
-    /// A job that is reported failed may be returned again for retry, after
-    /// some backoff period.
-    pub async fn job_finished(
-        &self,
-        arena: Arena,
-        job_id: JobId,
-        status: anyhow::Result<JobStatus>,
-    ) -> Result<(), StorageError> {
-        let engine = self.engine(arena)?;
-        engine.job_finished(job_id, status).await
-    }
-
-    /// Check whether the given job is still relevant.
-    ///
-    /// - If situation didn't change and the job is still relevant,
-    ///   returns [JobUpdate::Same]
-    ///
-    /// - If the job is still necessary, even though the path was
-    ///   updated, returns the new job counter within a
-    ///   [JobUpdate::Updated].
-    ///
-    /// - If the job is no longer necessary, either because it is done
-    ///   or because the cache or index state changed, returns
-    ///   [JobUpdate::Outdated].
-    pub async fn job_for_path(
-        &self,
-        arena: Arena,
-        path: &Path,
-    ) -> Result<Option<(JobId, Job)>, StorageError> {
-        match self.engine(arena)?.job_for_loc(path).await? {
-            None => Ok(None),
-            Some((id, job)) => Ok(job.into_external().map(|j| (id, j))),
-        }
-    }
-
-    /// Return the engine for an arena.
-    ///
-    /// Only indexed arenas have engines.
-    fn engine(&self, arena: Arena) -> Result<Arc<Engine>, StorageError> {
-        Ok(self
-            .arena_storage
-            .read()
-            .unwrap()
-            .get(&arena)
-            .ok_or_else(|| StorageError::UnknownArena(arena))?
-            .engine
-            .clone())
-    }
-
-    /// Return the [ArenaDatabase] for te given arena.
+    /// Return the [ArenaDatabase] for the given arena.
     fn arena_db(&self, arena: Arena) -> Result<Arc<ArenaDatabase>, StorageError> {
         Ok(self
             .arena_storage
@@ -440,16 +336,6 @@ impl Storage {
             .ok_or_else(|| StorageError::UnknownArena(arena))?
             .db
             .clone())
-    }
-
-    /// Return all engines
-    fn engines(&self) -> Vec<(Arena, Arc<Engine>)> {
-        self.arena_storage
-            .read()
-            .unwrap()
-            .iter()
-            .map(|(arena, storage)| (*arena, Arc::clone(&storage.engine)))
-            .collect::<Vec<_>>()
     }
 }
 

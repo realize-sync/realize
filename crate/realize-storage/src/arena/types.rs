@@ -572,68 +572,6 @@ impl ByteConvertible<HistoryTableEntry> for HistoryTableEntry {
     }
 }
 
-#[derive(Debug, Clone, Eq, PartialEq)]
-pub struct FailedJobTableEntry {
-    pub failure_count: u32,
-    pub retry: RetryJob,
-}
-
-#[derive(Debug, Clone, Eq, PartialEq)]
-pub enum RetryJob {
-    WhenPeerConnects,
-    After(UnixTime),
-}
-
-impl NamedType for FailedJobTableEntry {
-    fn typename() -> &'static str {
-        "engine.job"
-    }
-}
-
-impl ByteConvertible<FailedJobTableEntry> for FailedJobTableEntry {
-    fn from_bytes(data: &[u8]) -> Result<FailedJobTableEntry, ByteConversionError> {
-        let message_reader = serialize_packed::read_message(&mut &data[..], ReaderOptions::new())?;
-        let msg: engine_capnp::failed_job_table_entry::Reader =
-            message_reader.get_root::<engine_capnp::failed_job_table_entry::Reader>()?;
-
-        let retry = match msg.get_retry().which()? {
-            engine_capnp::failed_job_table_entry::retry::After(after_time) => {
-                RetryJob::After(UnixTime::from_secs(after_time))
-            }
-            engine_capnp::failed_job_table_entry::retry::WhenPeerConnects(()) => {
-                RetryJob::WhenPeerConnects
-            }
-        };
-
-        Ok(FailedJobTableEntry {
-            failure_count: msg.get_failure_count(),
-            retry,
-        })
-    }
-
-    fn to_bytes(&self) -> Result<Vec<u8>, ByteConversionError> {
-        let mut message = ::capnp::message::Builder::new_default();
-        let mut builder: engine_capnp::failed_job_table_entry::Builder =
-            message.init_root::<engine_capnp::failed_job_table_entry::Builder>();
-
-        builder.set_failure_count(self.failure_count);
-
-        match &self.retry {
-            RetryJob::After(time) => {
-                builder.get_retry().set_after(time.as_secs());
-            }
-            RetryJob::WhenPeerConnects => {
-                builder.get_retry().set_when_peer_connects(());
-            }
-        }
-
-        let mut buffer: Vec<u8> = Vec::new();
-        serialize_packed::write_message(&mut buffer, &message)?;
-
-        Ok(buffer)
-    }
-}
-
 /// Some change the [super::engine::Engine] finds necessary.
 #[derive(Eq, PartialEq, Debug, Clone)]
 pub enum Job {
@@ -686,36 +624,7 @@ pub(crate) enum StorageJob {
     UnprotectBlob(PathId),
 }
 
-impl StorageJob {
-    pub(crate) fn into_external(self) -> Option<Job> {
-        match self {
-            Self::External(job) => Some(job),
-            _ => None,
-        }
-    }
-
-    #[allow(dead_code)] // work in progress
-    pub(crate) fn kind(&self) -> JobKind {
-        match self {
-            Self::External(_) => JobKind::External,
-            _ => JobKind::Internal,
-        }
-    }
-}
-
-/// Different kind of jobs.
-///
-/// External jobs require the networ and internal jobs work on the
-/// database and local store.
-#[allow(dead_code)] // work in progress
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) enum JobKind {
-    External,
-    Internal,
-}
-
 /// An entry in the job table.
-#[allow(dead_code)] // Not used yet
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub(crate) struct JobTableEntry {
     /// Unique identifier for the job
@@ -2229,35 +2138,6 @@ mod tests {
 
         Ok(())
     }
-    #[tokio::test]
-    async fn convert_failed_job_table_entry_retry_after() -> anyhow::Result<()> {
-        let entry = FailedJobTableEntry {
-            failure_count: 3,
-            retry: RetryJob::After(UnixTime::from_secs(1234567890)),
-        };
-
-        assert_eq!(
-            entry,
-            FailedJobTableEntry::from_bytes(entry.clone().to_bytes()?.as_slice())?
-        );
-
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn convert_failed_job_table_entry_retry_when_peer_connects() -> anyhow::Result<()> {
-        let entry = FailedJobTableEntry {
-            failure_count: 3,
-            retry: RetryJob::WhenPeerConnects,
-        };
-
-        assert_eq!(
-            entry,
-            FailedJobTableEntry::from_bytes(entry.clone().to_bytes()?.as_slice())?
-        );
-
-        Ok(())
-    }
 
     #[test]
     fn convert_job_table_entry_external_download() -> anyhow::Result<()> {
@@ -2321,28 +2201,6 @@ mod tests {
         assert_eq!(
             unprotect,
             JobTableEntry::from_bytes(unprotect.to_bytes()?.as_slice())?
-        );
-
-        Ok(())
-    }
-
-    #[test]
-    fn job_kind() -> anyhow::Result<()> {
-        assert_eq!(
-            JobKind::External,
-            StorageJob::External(Job::Download(
-                realize_types::Path::parse("foo.txt")?,
-                Hash([0x01; 32]),
-            ))
-            .kind()
-        );
-        assert_eq!(
-            JobKind::Internal,
-            StorageJob::Unrealize {
-                pathid: PathId(1),
-                indexed_hash: Hash([0x02; 32]),
-            }
-            .kind()
         );
 
         Ok(())

@@ -1958,6 +1958,15 @@ mod tests {
         }
     }
 
+    fn blob_is_dirty(dirty: &WritableOpenDirty, blobid: BlobId) -> bool {
+        dirty
+            .dirty_pathids()
+            .into_iter()
+            .map(|pathid| BlobId::from_pathid(pathid))
+            .collect::<HashSet<_>>()
+            .contains(&blobid)
+    }
+
     #[test]
     fn create_blob() -> anyhow::Result<()> {
         let fixture = Fixture::setup()?;
@@ -3292,7 +3301,7 @@ mod tests {
             let blob_info = blobs.create(&mut tree, &marks, &path, &test_hash(), 100)?;
             assert_eq!(LruQueueId::Cached, blob_info.queue);
 
-            dirty.clear_dirty(); // clear all
+            dirty.clear_dirty();
             blobs.move_to_queue(&tree, &mut dirty, &path, LruQueueId::Protected)?;
 
             let updated_info = blobs.get(&tree, &path)?.unwrap();
@@ -3311,7 +3320,7 @@ mod tests {
                     .collect::<Result<Vec<_>, StorageError>>()?
             );
 
-            assert!(dirty_blobids(&dirty).contains(&blob_info.blobid));
+            assert!(blob_is_dirty(&dirty, blob_info.blobid));
         }
         let watch = fixture.db.blobs().watch_disk_usage();
         txn.commit()?;
@@ -3334,7 +3343,7 @@ mod tests {
         let blob_info = blobs.create(&mut tree, &marks, &path, &test_hash(), 100)?;
         assert_eq!(LruQueueId::Protected, blob_info.queue);
 
-        dirty.clear_dirty(); // clear all
+        dirty.clear_dirty();
         blobs.move_to_queue(&tree, &mut dirty, &path, LruQueueId::Cached)?;
 
         let updated_info = blobs.get(&tree, &path)?.unwrap();
@@ -3354,7 +3363,8 @@ mod tests {
         );
 
         assert!(blobs.head(LruQueueId::Protected).next().is_none());
-        assert!(dirty_blobids(&dirty).contains(&blob_info.blobid));
+        assert!(blob_is_dirty(&dirty, blob_info.blobid));
+
         Ok(())
     }
 
@@ -3372,7 +3382,7 @@ mod tests {
         let blob_info = blobs.create(&mut tree, &marks, &path, &test_hash(), 100)?;
         assert_eq!(LruQueueId::Protected, blob_info.queue);
 
-        dirty.clear_dirty(); // clear all
+        dirty.clear_dirty();
         blobs.move_to_queue(&tree, &mut dirty, &path, LruQueueId::Protected)?;
 
         // nothing changed, and the dirty bit wasn't set
@@ -4079,14 +4089,6 @@ mod tests {
         );
 
         Ok(())
-    }
-
-    fn dirty_blobids(dirty: &WritableOpenDirty) -> HashSet<BlobId> {
-        dirty
-            .dirty_pathids()
-            .into_iter()
-            .map(|pathid| BlobId::from_pathid(pathid))
-            .collect()
     }
 
     #[tokio::test]
