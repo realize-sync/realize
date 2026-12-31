@@ -36,6 +36,8 @@ pub struct HouseholdFixture {
     tempdir: TempDir,
     servers: HashMap<Peer, Arc<Server>>,
     guards: RefCell<Vec<JobProcessorGuard>>,
+    households: RefCell<HashMap<Peer, Arc<Household>>>,
+    transfers: RefCell<HashMap<Peer, Arc<Transfer>>>,
 }
 
 impl HouseholdFixture {
@@ -77,46 +79,13 @@ impl HouseholdFixture {
             tempdir,
             servers: HashMap::new(),
             guards: RefCell::new(vec![]),
+            households: RefCell::new(HashMap::new()),
+            transfers: RefCell::new(HashMap::new()),
         })
     }
 
     pub fn server(&self, peer: Peer) -> Option<&Arc<Server>> {
         self.servers.get(&peer)
-    }
-
-    /// Run a test with two peers, [HouseholdFixture::a] and
-    /// [HouseholdFixture::b] running and inter-connected.
-    pub async fn with_two_peers(&mut self) -> anyhow::Result<WithTwoPeers> {
-        let a = HouseholdFixture::a();
-        let b = HouseholdFixture::b();
-        let addr_a = self.pick_port(a)?;
-        let addr_b = self.pick_port(b)?;
-        assert!(addr_a != addr_b);
-
-        let local = LocalSet::new();
-
-        let household_a = self.create_household(&local, a)?;
-        let mut server_a = Server::new(self.peers.networking(a)?);
-        household_a.register(&mut server_a);
-        let server_a = Arc::new(server_a);
-        self.servers.insert(a, Arc::clone(&server_a));
-
-        let household_b = self.create_household(&local, b)?;
-        let mut server_b = Server::new(self.peers.networking(b)?);
-        household_b.register(&mut server_b);
-        let server_b = Arc::new(server_b);
-        self.servers.insert(b, Arc::clone(&server_b));
-
-        Ok(WithTwoPeers {
-            local,
-            addr_a,
-            household_a,
-            server_a,
-            addr_b,
-            household_b,
-            server_b,
-            connected: false,
-        })
     }
 
     /// Path where files for the test arena of the given peer are stored.
@@ -139,6 +108,84 @@ impl HouseholdFixture {
         Ok(self.storage(peer)?.cache())
     }
 
+    /// Create a household for the given peer.
+    ///
+    /// This just spawns the Household on the LocalSet. The LocalSet
+    /// must be run for the household to do something.
+    ///
+    /// This is a lower-level call that's usually not called directly. Prefer calling with_two_peers or with_three_peers
+    pub fn household(&self, local: &LocalSet, peer: Peer) -> anyhow::Result<Arc<Household>> {
+        let mut households = self.households.borrow_mut();
+        if let Some(household) = households.get(&peer) {
+            return Ok(Arc::clone(household));
+        }
+
+        let storage = self
+            .peer_storage
+            .get(&peer)
+            .ok_or_else(|| anyhow::anyhow!("unknown peer: {peer}"))?;
+
+        let household = Household::spawn(local, self.peers.networking(peer)?, storage.clone())?;
+        households.insert(peer, Arc::clone(&household));
+
+        let transfer = Transfer::new(&household, storage, true, 2);
+        let guard = storage.set_job_processor(&transfer)?;
+        self.guards.borrow_mut().push(guard);
+
+        self.transfers
+            .borrow_mut()
+            .insert(peer, Arc::clone(&transfer));
+
+        Ok(household)
+    }
+
+    /// Return the transfer created for the houshold of `peer`.
+    ///
+    /// The household must have been created for this to work.
+    pub(crate) fn transfer(&self, peer: Peer) -> anyhow::Result<Arc<Transfer>> {
+        self.transfers
+            .borrow()
+            .get(&peer)
+            .map(|t| Arc::clone(t))
+            .ok_or_else(|| {
+                anyhow::anyhow!("no transfer for {peer}. Did you call create_household({peer})?")
+            })
+    }
+
+    /// Run a test with two peers, [HouseholdFixture::a] and
+    /// [HouseholdFixture::b] running and inter-connected.
+    pub async fn with_two_peers(&mut self) -> anyhow::Result<WithTwoPeers> {
+        let a = HouseholdFixture::a();
+        let b = HouseholdFixture::b();
+        let addr_a = self.pick_port(a)?;
+        let addr_b = self.pick_port(b)?;
+        assert!(addr_a != addr_b);
+
+        let local = LocalSet::new();
+
+        let household_a = self.household(&local, a)?;
+        let mut server_a = Server::new(self.peers.networking(a)?);
+        household_a.register(&mut server_a);
+        let server_a = Arc::new(server_a);
+        self.servers.insert(a, Arc::clone(&server_a));
+
+        let household_b = self.household(&local, b)?;
+        let mut server_b = Server::new(self.peers.networking(b)?);
+        household_b.register(&mut server_b);
+        let server_b = Arc::new(server_b);
+        self.servers.insert(b, Arc::clone(&server_b));
+
+        Ok(WithTwoPeers {
+            local,
+            addr_a,
+            household_a,
+            server_a,
+            addr_b,
+            household_b,
+            server_b,
+            connected: false,
+        })
+    }
     /// Wait for the given file to appear in the given peer's cache, in the test arena.
     ///
     /// This function waits for a specific version of the file (identified by hash) to avoid
@@ -224,26 +271,6 @@ impl HouseholdFixture {
     /// This is a lower-level call that's usually not called directly. Prefer calling with_two_peers or with_three_peers
     pub fn pick_port(&mut self, peer: Peer) -> anyhow::Result<HostPort> {
         self.peers.pick_port(peer)
-    }
-
-    /// Create a household for the given peer.
-    ///
-    /// This just spawns the Household on the LocalSet. The LocalSet
-    /// must be run for the household to do something.
-    ///
-    /// This is a lower-level call that's usually not called directly. Prefer calling with_two_peers or with_three_peers
-    pub fn create_household(&self, local: &LocalSet, peer: Peer) -> anyhow::Result<Arc<Household>> {
-        let storage = self
-            .peer_storage
-            .get(&peer)
-            .ok_or_else(|| anyhow::anyhow!("unknown peer: {peer}"))?;
-
-        let household = Household::spawn(local, self.peers.networking(peer)?, storage.clone())?;
-
-        let guard = storage.set_job_processor(Transfer::new(&household, storage, true, 2))?;
-        self.guards.borrow_mut().push(guard);
-
-        Ok(household)
     }
 }
 

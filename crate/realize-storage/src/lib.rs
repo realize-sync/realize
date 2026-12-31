@@ -241,10 +241,10 @@ impl Storage {
     /// is dropped or replaced by another call to [`Storage::set_job_processor`].
     pub fn set_job_processor<P: JobProcessor>(
         &self,
-        processor: P,
+        processor: &Arc<P>,
     ) -> Result<JobProcessorGuard, StorageError> {
         log::trace!("JobProcessor specified; will handle downloads");
-        let processor: Arc<dyn DynJobProcessor> = Arc::new(processor);
+        let processor: Arc<dyn DynJobProcessor> = processor.clone();
         let weak = Arc::downgrade(&processor);
         self.job_processor_watch_tx
             .send(Some(weak))
@@ -482,10 +482,12 @@ mod tests {
         let job = Job::Download(Path::parse("foo")?, realize_types::Hash([1u8; 32]));
 
         // Register a processor that captures Arc<Storage>.
-        let guard1 = fixture.storage.set_job_processor(FakeJobProcessor::new(
-            &fixture.storage,
-            JobStatus::Abandoned("first"),
-        ))?;
+        let guard1 = fixture
+            .storage
+            .set_job_processor(&Arc::new(FakeJobProcessor::new(
+                &fixture.storage,
+                JobStatus::Abandoned("first"),
+            )))?;
         assert_eq!(2, Arc::strong_count(&fixture.storage));
 
         watch.changed().await?;
@@ -505,7 +507,10 @@ mod tests {
         // Replacing with a second processor updates the watch channel.
         let guard2 = fixture
             .storage
-            .set_job_processor(FakeJobProcessor::new(&fixture.storage, JobStatus::Done))?;
+            .set_job_processor(&Arc::new(FakeJobProcessor::new(
+                &fixture.storage,
+                JobStatus::Done,
+            )))?;
         assert_eq!(3, Arc::strong_count(&fixture.storage));
 
         watch.changed().await?;

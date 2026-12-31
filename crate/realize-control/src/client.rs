@@ -2,7 +2,7 @@
 use crate::tracker::JobInfo;
 use crate::types::TransferNotification;
 use capnp::capability::Promise;
-use realize_core::consensus::types::{JobAction, JobProgress};
+use realize_core::consensus::types::JobAction;
 use realize_core::rpc::control::control_capnp;
 use realize_core::rpc::control::control_capnp::transfer::subscriber::{NotifyParams, ResetParams};
 use realize_core::rpc::control::control_capnp::transfer_notification;

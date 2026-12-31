@@ -25,7 +25,7 @@ impl Transfer {
         storage: &Arc<Storage>,
         enabled: bool,
         parallelism: u32,
-    ) -> Self {
+    ) -> Arc<Self> {
         let inner = InnerTransfer::new(
             HouseholdPeerStatus {
                 household: Arc::clone(&household),
@@ -34,11 +34,11 @@ impl Transfer {
             parallelism,
         );
 
-        Self {
+        Arc::new(Self {
             inner,
             household: Arc::clone(household),
             storage: Arc::clone(storage),
-        }
+        })
     }
 
     /// Subscribe to [TransferNotification]s.

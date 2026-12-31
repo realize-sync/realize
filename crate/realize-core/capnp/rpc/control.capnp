@@ -45,6 +45,7 @@ interface Transfer {
   shutdown @2 () -> ();
   isRunning @3 () -> (running: Bool);
   allJobs @4 () -> (jobs: List(JobInfo)); # List pending, active and failed jobs.
+  getJob @5 (pathid: UInt64) -> (job: JobInfo); 
 
   interface Subscriber {
     notify @0 (notification: TransferNotification) -> stream;
@@ -98,11 +99,9 @@ struct Job {
 
 struct JobInfo {
   arena @0: Text;
-  id @1: UInt64;
-  job @2: Job;
-  progress @3: JobProgress;
-  action @4: JobAction;
-  byteProgress @5: ByteProgress;
+  pathid @1: UInt64;
+  id @2: UInt64;
+  job @3: Job;
 }
 
 struct ByteProgress {

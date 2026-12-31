@@ -8,6 +8,7 @@ use super::control_capnp::control::{
     ListAttrResults, ListPeersParams, ListPeersResults, RemoveArenaParams, RemoveArenaResults,
     SetAttrParams, SetAttrResults, TransferParams, TransferResults,
 };
+use crate::consensus::transfer::Transfer;
 use crate::rpc::control::control_capnp::transfer;
 use crate::rpc::{Household, household::ConnectionStatus};
 use capnp::capability::Promise;
@@ -22,11 +23,20 @@ use std::sync::Arc;
 pub(crate) struct ControlServer {
     storage: Arc<Storage>,
     household: Arc<Household>,
+    transfer: Arc<Transfer>,
 }
 
 impl ControlServer {
-    pub(crate) fn new(storage: Arc<Storage>, household: Arc<Household>) -> ControlServer {
-        Self { storage, household }
+    pub(crate) fn new(
+        storage: &Arc<Storage>,
+        household: &Arc<Household>,
+        transfer: &Arc<Transfer>,
+    ) -> ControlServer {
+        Self {
+            storage: Arc::clone(storage),
+            household: Arc::clone(household),
+            transfer: Arc::clone(transfer),
+        }
     }
 
     pub(crate) fn into_client(self) -> control::Client {
@@ -40,9 +50,11 @@ impl control::Server for ControlServer {
         _: TransferParams,
         mut results: TransferResults,
     ) -> Promise<(), capnp::Error> {
+        let transfer = Arc::clone(&self.transfer);
+        let storage = Arc::clone(&self.storage);
         results
             .get()
-            .set_transfer(capnp_rpc::new_client(TransferServer {}));
+            .set_transfer(capnp_rpc::new_client(TransferServer { transfer, storage }));
 
         Promise::ok(())
     }
@@ -325,23 +337,19 @@ fn fill_issue(
 }
 
 #[derive(Clone)]
-struct TransferServer {}
+struct TransferServer {
+    transfer: Arc<Transfer>,
+    storage: Arc<Storage>,
+}
 
 impl transfer::Server for TransferServer {
-    fn subscribe(
-        self: Rc<Self>,
-        _: transfer::SubscribeParams,
-        _: transfer::SubscribeResults,
-    ) -> Promise<(), capnp::Error> {
-        Promise::err(capnp::Error::failed("todo".to_string()))
-    }
-
     fn start(
         self: Rc<Self>,
         _: transfer::StartParams,
         _: transfer::StartResults,
     ) -> Promise<(), capnp::Error> {
-        Promise::err(capnp::Error::failed("todo".to_string()))
+        self.transfer.set_enabled(true);
+        Promise::ok(())
     }
 
     fn shutdown(
@@ -349,21 +357,41 @@ impl transfer::Server for TransferServer {
         _: transfer::ShutdownParams,
         _: transfer::ShutdownResults,
     ) -> Promise<(), capnp::Error> {
-        Promise::err(capnp::Error::failed("todo".to_string()))
+        self.transfer.set_enabled(false);
+        Promise::ok(())
     }
 
     fn is_running(
         self: Rc<Self>,
         _: transfer::IsRunningParams,
-        _: transfer::IsRunningResults,
+        mut results: transfer::IsRunningResults,
     ) -> Promise<(), capnp::Error> {
-        Promise::err(capnp::Error::failed("todo".to_string()))
+        let enabled = self.transfer.is_enabled();
+
+        results.get().set_running(enabled);
+        Promise::ok(())
     }
 
     fn all_jobs(
         self: Rc<Self>,
         _: transfer::AllJobsParams,
         _: transfer::AllJobsResults,
+    ) -> Promise<(), capnp::Error> {
+        Promise::err(capnp::Error::failed("todo".to_string()))
+    }
+
+    fn get_job(
+        self: Rc<Self>,
+        _: transfer::GetJobParams,
+        _: transfer::GetJobResults,
+    ) -> Promise<(), capnp::Error> {
+        Promise::err(capnp::Error::failed("todo".to_string()))
+    }
+
+    fn subscribe(
+        self: Rc<Self>,
+        _: transfer::SubscribeParams,
+        _: transfer::SubscribeResults,
     ) -> Promise<(), capnp::Error> {
         Promise::err(capnp::Error::failed("todo".to_string()))
     }
@@ -403,8 +431,9 @@ fn parse_peer(reader: capnp::text::Reader<'_>) -> Result<Peer, capnp::Error> {
 mod tests {
     use super::*;
     use crate::consensus::types::TransferNotification;
+    use crate::rpc::control::client;
     use crate::rpc::testing::{self, HouseholdFixture};
-    use crate::rpc::{Household, PeerStatus, result_capnp};
+    use crate::rpc::{PeerStatus, result_capnp};
     use assert_fs::TempDir;
     use assert_fs::prelude::PathChild;
     use realize_network::unixsocket;
@@ -474,14 +503,11 @@ mod tests {
             })
         }
 
-        async fn bind_server(
-            &self,
-            local: &LocalSet,
-            peer: Peer,
-            household: Arc<Household>,
-        ) -> anyhow::Result<PathBuf> {
+        async fn bind_server(&self, local: &LocalSet, peer: Peer) -> anyhow::Result<PathBuf> {
             let storage = self.inner.storage(peer)?;
-            let server = ControlServer::new(Arc::clone(storage), household);
+            let household = self.inner.household(local, peer)?;
+            let transfer = self.inner.transfer(peer)?;
+            let server = ControlServer::new(storage, &household, &transfer);
 
             let sockpath = self
                 .tempdir
@@ -515,7 +541,7 @@ mod tests {
 
                 testing::connect(&household_a, b).await?;
 
-                let sockpath = fixture.bind_server(&local, a, household_a.clone()).await?;
+                let sockpath = fixture.bind_server(&local, a).await?;
 
                 local
                     .run_until(async move {
@@ -624,7 +650,7 @@ mod tests {
 
                 testing::connect(&household_a, b).await?;
 
-                let sockpath = fixture.bind_server(&local, a, household_a.clone()).await?;
+                let sockpath = fixture.bind_server(&local, a).await?;
                 local
                     .run_until(async move {
                         let control: control::Client = unixsocket::connect(&sockpath).await?;
@@ -732,7 +758,7 @@ mod tests {
 
                 testing::connect(&household_a, b).await?;
 
-                let sockpath = fixture.bind_server(&local, a, household_a.clone()).await?;
+                let sockpath = fixture.bind_server(&local, a).await?;
 
                 local
                     .run_until(async move {
@@ -803,9 +829,8 @@ mod tests {
         let fixture = Fixture::setup().await?;
         let peer = HouseholdFixture::a();
         let local = LocalSet::new();
-        let household = fixture.inner.create_household(&local, peer)?;
         let storage = fixture.inner.storage(peer)?;
-        let sockpath = fixture.bind_server(&local, peer, household.clone()).await?;
+        let sockpath = fixture.bind_server(&local, peer).await?;
         local
             .run_until(async move {
                 let control: control::Client = unixsocket::connect(&sockpath).await?;
@@ -838,9 +863,8 @@ mod tests {
         let fixture = Fixture::setup().await?;
         let peer = HouseholdFixture::a();
         let local = LocalSet::new();
-        let household = fixture.inner.create_household(&local, peer)?;
         let storage = fixture.inner.storage(peer)?;
-        let sockpath = fixture.bind_server(&local, peer, household.clone()).await?;
+        let sockpath = fixture.bind_server(&local, peer).await?;
         local
             .run_until(async move {
                 let control: control::Client = unixsocket::connect(&sockpath).await?;
@@ -889,9 +913,8 @@ mod tests {
         let peer = HouseholdFixture::a();
         let local = LocalSet::new();
         let datadir = fixture.inner.arena_root(peer).to_path_buf();
-        let household = fixture.inner.create_household(&local, peer)?;
         let storage = fixture.inner.storage(peer)?;
-        let sockpath = fixture.bind_server(&local, peer, household.clone()).await?;
+        let sockpath = fixture.bind_server(&local, peer).await?;
         local
             .run_until(async move {
                 let control: control::Client = unixsocket::connect(&sockpath).await?;
@@ -930,8 +953,7 @@ mod tests {
         let arena = HouseholdFixture::test_arena();
         let peer = HouseholdFixture::a();
         let local = LocalSet::new();
-        let household = fixture.inner.create_household(&local, peer)?;
-        let sockpath = fixture.bind_server(&local, peer, household.clone()).await?;
+        let sockpath = fixture.bind_server(&local, peer).await?;
 
         local
             .run_until(async move {
@@ -972,9 +994,8 @@ mod tests {
         let arena = HouseholdFixture::test_arena();
         let peer = HouseholdFixture::a();
         let local = LocalSet::new();
-        let household = fixture.inner.create_household(&local, peer)?;
         let storage = fixture.inner.storage(peer)?;
-        let sockpath = fixture.bind_server(&local, peer, household.clone()).await?;
+        let sockpath = fixture.bind_server(&local, peer).await?;
 
         local
             .run_until(async move {
@@ -1011,9 +1032,8 @@ mod tests {
         let arena = HouseholdFixture::test_arena();
         let peer = HouseholdFixture::a();
         let local = LocalSet::new();
-        let household = fixture.inner.create_household(&local, peer)?;
         let storage = fixture.inner.storage(peer)?;
-        let sockpath = fixture.bind_server(&local, peer, household.clone()).await?;
+        let sockpath = fixture.bind_server(&local, peer).await?;
 
         local
             .run_until(async move {
@@ -1048,8 +1068,7 @@ mod tests {
         let arena = HouseholdFixture::test_arena();
         let peer = HouseholdFixture::a();
         let local = LocalSet::new();
-        let household = fixture.inner.create_household(&local, peer)?;
-        let sockpath = fixture.bind_server(&local, peer, household.clone()).await?;
+        let sockpath = fixture.bind_server(&local, peer).await?;
 
         local
             .run_until(async move {
@@ -1103,8 +1122,7 @@ mod tests {
         let arena = HouseholdFixture::test_arena();
         let peer = HouseholdFixture::a();
         let local = LocalSet::new();
-        let household = fixture.inner.create_household(&local, peer)?;
-        let sockpath = fixture.bind_server(&local, peer, household.clone()).await?;
+        let sockpath = fixture.bind_server(&local, peer).await?;
 
         local
             .run_until(async move {
@@ -1125,8 +1143,7 @@ mod tests {
         let arena = HouseholdFixture::test_arena();
         let peer = HouseholdFixture::a();
         let local = LocalSet::new();
-        let household = fixture.inner.create_household(&local, peer)?;
-        let sockpath = fixture.bind_server(&local, peer, household.clone()).await?;
+        let sockpath = fixture.bind_server(&local, peer).await?;
 
         local
             .run_until(async move {
@@ -1134,6 +1151,37 @@ mod tests {
                 let mut request = control.empty_cache_request();
                 request.get().set_arena(arena.as_str());
                 request.send().promise.await?;
+                Ok::<(), anyhow::Error>(())
+            })
+            .await?;
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn transfer_start_and_shutdown() -> anyhow::Result<()> {
+        let fixture = Fixture::setup().await?;
+        let peer = HouseholdFixture::a();
+        let local = LocalSet::new();
+        let sockpath = fixture.bind_server(&local, peer).await?;
+
+        local
+            .run_until(async move {
+                let control = client::connect(&sockpath).await?;
+                let transfer = client::get_transfer(&control).await?;
+
+                transfer.start_request().send().promise.await?;
+
+                assert!(fixture.inner.transfer(peer)?.is_enabled());
+
+                let is_running_result = transfer.is_running_request().send().promise.await?;
+                assert!(is_running_result.get()?.get_running());
+
+                transfer.shutdown_request().send().promise.await?;
+                assert!(!fixture.inner.transfer(peer)?.is_enabled());
+
+                let is_running_result = transfer.is_running_request().send().promise.await?;
+                assert!(!is_running_result.get()?.get_running());
                 Ok::<(), anyhow::Error>(())
             })
             .await?;

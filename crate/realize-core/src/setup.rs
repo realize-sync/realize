@@ -18,6 +18,7 @@ pub struct SetupHelper {
     pub networking: Networking,
     pub storage: Arc<Storage>,
     pub household: Arc<Household>,
+    transfer: Arc<Transfer>,
     _job_processor_guard: JobProcessorGuard,
 }
 
@@ -48,17 +49,19 @@ impl SetupHelper {
                 .join(", ")
         );
         let household = Household::spawn(local, networking.clone(), storage.clone())?;
-        let job_processor_guard = storage.set_job_processor(Transfer::new(
+        let transfer = Transfer::new(
             &household,
             &storage,
             config.transfer.enabled.unwrap_or(true),
             config.transfer.max_simultaneous_downloads.unwrap_or(8),
-        ))?;
+        );
+        let job_processor_guard = storage.set_job_processor(&transfer)?;
 
         Ok(Self {
             networking,
             storage,
             household,
+            transfer,
             _job_processor_guard: job_processor_guard,
         })
     }
@@ -104,7 +107,7 @@ impl SetupHelper {
         };
 
         let token = CancellationToken::new();
-        let control_server = ControlServer::new(Arc::clone(&self.storage), self.household.clone());
+        let control_server = ControlServer::new(&self.storage, &self.household, &self.transfer);
         unixsocket::bind(
             local,
             path.as_ref(),
