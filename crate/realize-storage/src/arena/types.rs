@@ -589,6 +589,8 @@ pub struct JobInfo {
     ///
     /// If None and failure_count > 0, the job won't be retried.
     pub backoff: Option<UnixTime>,
+    /// (available, total) in bytes, if known
+    pub availability: Option<(u64, u64)>,
 }
 
 /// Some change the [super::engine::Engine] finds necessary.

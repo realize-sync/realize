@@ -554,7 +554,7 @@ mod tests {
     use assert_fs::TempDir;
     use assert_fs::prelude::PathChild;
     use realize_network::unixsocket;
-    use realize_storage::{Job, JobProcessor, JobStatus, Mark, Notification};
+    use realize_storage::{FileContent, Job, JobProcessor, JobStatus, Mark, Notification};
     use realize_types::{Hash, Path, Peer, UnixTime};
     use std::collections::BTreeSet;
     use std::path::PathBuf;
@@ -1381,6 +1381,9 @@ mod tests {
             Some(UnixTime::from_secs(backoff))
         };
 
+        let total_bytes = reader.get_total_bytes();
+        let available_bytes = reader.get_available_bytes();
+
         Ok(JobInfo {
             arena,
             pathid,
@@ -1388,6 +1391,11 @@ mod tests {
             job: Job::Download(path, hash),
             failure_count,
             backoff,
+            availability: if total_bytes > 0 {
+                Some((available_bytes, total_bytes))
+            } else {
+                None
+            },
         })
     }
 
@@ -2113,6 +2121,7 @@ mod tests {
                     job: Job::Download(Path::parse("fresh")?, Hash([1; 32])),
                     failure_count: 0,
                     backoff: None,
+                    availability: Some((0, 100)),
                 },
                 TransferState::Pending,
             ),
@@ -2124,6 +2133,7 @@ mod tests {
                     job: Job::Download(Path::parse("retrying")?, Hash([2; 32])),
                     failure_count: 3,
                     backoff: Some(UnixTime::from_secs(1700000000)),
+                    availability: Some((512, 2048)),
                 },
                 TransferState::Idle,
             ),
@@ -2135,6 +2145,7 @@ mod tests {
                     job: Job::Download(Path::parse("abandoned")?, Hash([3; 32])),
                     failure_count: 5,
                     backoff: None,
+                    availability: Some((4096, 4096)),
                 },
                 TransferState::Idle,
             ),
@@ -2235,6 +2246,76 @@ mod tests {
                 let res = req.send().promise.await?;
                 assert!(res.get()?.has_job());
                 assert_eq!(read_job_info(res.get()?.get_job()?)?, job);
+
+                Ok::<(), anyhow::Error>(())
+            })
+            .await?;
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn transfer_reports_job_total_and_available_bytes() -> anyhow::Result<()> {
+        let fixture = Fixture::setup().await?;
+        let arena = HouseholdFixture::test_arena();
+        let peer = HouseholdFixture::a();
+        let local = LocalSet::new();
+        let storage = fixture.inner.storage(peer)?;
+        let sockpath = fixture.bind_server(&local, peer).await?;
+
+        local
+            .run_until(async move {
+                let control = client::connect(&sockpath).await?;
+                let transfer = client::get_transfer(&control).await?;
+
+                // Keep transfer disabled so the job stays queued while we inspect it.
+                transfer.shutdown_request().send().promise.await?;
+                storage.set_arena_mark(arena, Mark::Keep).await?;
+
+                let path = Path::parse("partial.bin")?;
+                let hash = Hash([7; 32]);
+                storage
+                    .update(
+                        Peer::from("other"),
+                        Notification::Add {
+                            arena,
+                            index: 1,
+                            path: path.clone(),
+                            mtime: UnixTime::from_secs(1234567890),
+                            size: 100,
+                            hash: hash.clone(),
+                        },
+                    )
+                    .await?;
+
+                // Before a blob is created, total_bytes comes from the cache entry.
+                let jobs = read_all_jobs(&transfer).await?;
+                assert_eq!(jobs.len(), 1);
+                let job = &jobs[0];
+                assert_eq!(job.availability, Some((0, 100)));
+
+                // Create the blob and write partial data.
+                let FileContent::Remote(mut blob) =
+                    storage.cache().file_content((arena, &path)).await?
+                else {
+                    anyhow::bail!("expected remote blob");
+                };
+                blob.update(0, &[1u8; 15]).await?;
+                blob.update(40, &[2u8; 10]).await?;
+                blob.update_db().await?;
+
+                let jobs = read_all_jobs(&transfer).await?;
+                assert_eq!(jobs.len(), 1);
+                assert_eq!(jobs[0].availability, Some((25, 100)));
+
+                let mut req = transfer.get_job_request();
+                req.get().set_arena(arena.as_str());
+                req.get().set_pathid(jobs[0].pathid.as_u64());
+                let res = req.send().promise.await?;
+                assert!(res.get()?.has_job());
+                let fetched = read_job_info(res.get()?.get_job()?)?;
+                assert_eq!(fetched.availability, Some((25, 100)));
+                assert_eq!(fetched, jobs[0]);
 
                 Ok::<(), anyhow::Error>(())
             })

@@ -1,17 +1,16 @@
-use std::sync::Arc;
-
-use crate::arena::blob::BlobReadOperations;
+use crate::arena::blob::{BlobExt, BlobReadOperations};
 use crate::arena::cache::CacheReadOperations;
 use crate::arena::db::{AfterCommit, ArenaDatabase, Tag};
 use crate::arena::engine;
 use crate::arena::fs::TreeLoc;
 use crate::arena::tree::{TreeExt, TreeReadOperations, WritableOpenTree};
-use crate::arena::types::{JobInfo, JobTableEntry, StorageJob};
+use crate::arena::types::{Job, JobInfo, JobTableEntry, StorageJob};
 use crate::types::PathId;
 use crate::utils::holder::Holder;
 use crate::{JobId, StorageError};
-use realize_types::UnixTime;
+use realize_types::{Arena, ByteRanges, UnixTime};
 use redb::{ReadableTable, Table};
+use std::sync::Arc;
 use tokio::sync::broadcast;
 
 /// Return information about all external jobs on the database.
@@ -19,25 +18,14 @@ pub(crate) async fn all_jobinfos(db: &Arc<ArenaDatabase>) -> Result<Vec<JobInfo>
     let arena = db.arena();
     db.read_with(move |txn| {
         let jobs = txn.read_jobs()?;
+        let blobs = txn.read_blobs()?;
+        let cache = txn.read_cache()?;
 
         let mut ret = vec![];
         for job in jobs.all_jobs() {
             let (pathid, entry) = job?;
-            if let JobTableEntry {
-                jobid,
-                job: StorageJob::External(job),
-                failure_count,
-                backoff,
-            } = entry
-            {
-                ret.push(JobInfo {
-                    arena,
-                    pathid,
-                    jobid,
-                    job,
-                    failure_count,
-                    backoff,
-                });
+            if let Some(info) = build_jobinfo(&blobs, &cache, arena, pathid, entry)? {
+                ret.push(info);
             }
         }
 
@@ -53,26 +41,75 @@ pub(crate) async fn jobinfo_for_pathid(
     let arena = db.arena();
     db.read_with(move |txn| {
         let jobs = txn.read_jobs()?;
-        if let Some(JobTableEntry {
-            jobid,
-            job: StorageJob::External(job),
-            failure_count,
-            backoff,
-        }) = jobs.get_at_pathid(pathid)?
-        {
-            Ok(Some(JobInfo {
-                arena,
-                pathid,
-                jobid,
-                job,
-                failure_count,
-                backoff,
-            }))
-        } else {
-            Ok(None)
-        }
+        let Some(entry) = jobs.get_at_pathid(pathid)? else {
+            return Ok(None);
+        };
+        let blobs = txn.read_blobs()?;
+        let cache = txn.read_cache()?;
+
+        build_jobinfo(&blobs, &cache, arena, pathid, entry)
     })
     .await
+}
+
+fn build_jobinfo(
+    blobs: &impl BlobReadOperations,
+    cache: &impl CacheReadOperations,
+    arena: Arena,
+    pathid: PathId,
+    entry: JobTableEntry,
+) -> Result<Option<JobInfo>, StorageError> {
+    let JobTableEntry {
+        jobid,
+        job: StorageJob::External(job),
+        failure_count,
+        backoff,
+    } = entry
+    else {
+        return Ok(None);
+    };
+
+    let availability = job_byte_counts(pathid, &job, blobs, cache)?;
+
+    Ok(Some(JobInfo {
+        arena,
+        pathid,
+        jobid,
+        job,
+        failure_count,
+        backoff,
+        availability,
+    }))
+}
+
+/// Compute `(total_bytes, available_bytes)` for an external [Job].
+///
+/// Queries the blob at `pathid` matching the job's hash first. If no matching
+/// blob exists yet, falls back to the cache entry for `total_bytes` with
+/// `available_bytes = 0`.
+fn job_byte_counts(
+    pathid: PathId,
+    job: &Job,
+    blobs: &impl BlobReadOperations,
+    cache: &impl CacheReadOperations,
+) -> Result<Option<(u64, u64)>, StorageError> {
+    let hash = job.hash();
+    if let Some(blob) = blobs.get_with_pathid(pathid)?
+        && blob.version.matches_hash(hash)
+    {
+        let available_bytes = ByteRanges::single(0, blob.size)
+            .intersection(&blob.available_ranges)
+            .bytecount();
+        return Ok(Some((blob.size, available_bytes)));
+    }
+
+    if let Some(file) = cache.file_at_pathid(pathid)?
+        && file.version.matches_hash(hash)
+    {
+        return Ok(Some((file.size, 0)));
+    }
+
+    Ok(None)
 }
 
 /// Report notable changes to the job table.
@@ -1278,6 +1315,18 @@ mod tests {
             assert!(jobs.mark_failed(pathid2, JobId(2), Some(&backoff))?);
             assert!(jobs.mark_failed(pathid3, JobId(3), None)?);
         }
+        {
+            let marks = txn.read_marks()?;
+            let mut tree = txn.write_tree()?;
+            let mut blobs = txn.write_blobs()?;
+            blobs.create(&mut tree, &marks, &path2, &VERSION_1, 10)?;
+            blobs.extend_cache_status(
+                &tree,
+                &path2,
+                &Version::Indexed(VERSION_1),
+                &ByteRanges::single(0, 4),
+            )?;
+        }
         txn.commit()?;
 
         // Verify the internal job exists in the job table.
@@ -1301,6 +1350,7 @@ mod tests {
                     job: Job::Download(path1, VERSION_1),
                     failure_count: 0,
                     backoff: None,
+                    availability: Some((0, 10))
                 },
                 JobInfo {
                     arena: fixture.db.arena(),
@@ -1309,6 +1359,7 @@ mod tests {
                     job: Job::Download(path2, VERSION_1),
                     failure_count: 1,
                     backoff: Some(backoff),
+                    availability: Some((4, 10))
                 },
                 JobInfo {
                     arena: fixture.db.arena(),
@@ -1317,6 +1368,7 @@ mod tests {
                     job: Job::Download(path3, VERSION_1),
                     failure_count: 1,
                     backoff: None,
+                    availability: Some((0, 10))
                 },
             ]
         );
@@ -1342,6 +1394,7 @@ mod tests {
                 job: Job::Download(path.clone(), VERSION_1),
                 failure_count: 0,
                 backoff: None,
+                availability: Some((0, 10))
             })
         );
 
@@ -1363,6 +1416,7 @@ mod tests {
                 job: Job::Download(path.clone(), VERSION_1),
                 failure_count: 1,
                 backoff: Some(backoff),
+                availability: Some((0, 10))
             })
         );
 
@@ -1380,8 +1434,118 @@ mod tests {
                 job: Job::Download(path, VERSION_1),
                 failure_count: 2,
                 backoff: None,
+                availability: Some((0, 10))
             })
         );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn jobinfo_byte_counts_from_blob_and_cache() -> anyhow::Result<()> {
+        let fixture = Fixture::setup()?;
+        let path = some_path();
+
+        let txn = fixture.db.begin_write()?;
+        let pathid = fixture.create_file(&txn, &path)?;
+        txn.commit()?;
+
+        // Before a blob is created, total_bytes falls back to the cache entry.
+        let info = jobinfo_for_pathid(&fixture.db, pathid).await?.unwrap();
+        assert_eq!(info.availability, Some((0, 10)));
+
+        // Empty blob for the matching hash reports total_bytes and 0 available.
+        let txn = fixture.db.begin_write()?;
+        {
+            let marks = txn.read_marks()?;
+            let mut tree = txn.write_tree()?;
+            let mut blobs = txn.write_blobs()?;
+            blobs.create(&mut tree, &marks, &path, &VERSION_1, 10)?;
+        }
+        txn.commit()?;
+
+        let info = jobinfo_for_pathid(&fixture.db, pathid).await?.unwrap();
+        assert_eq!(info.availability, Some((0, 10)));
+
+        // Non-contiguous partial ranges are summed into available_bytes.
+        let txn = fixture.db.begin_write()?;
+        {
+            let tree = txn.read_tree()?;
+            let mut blobs = txn.write_blobs()?;
+            blobs.extend_cache_status(
+                &tree,
+                &path,
+                &Version::Indexed(VERSION_1),
+                &ByteRanges::single(0, 3),
+            )?;
+            blobs.extend_cache_status(
+                &tree,
+                &path,
+                &Version::Indexed(VERSION_1),
+                &ByteRanges::single(6, 8),
+            )?;
+        }
+        txn.commit()?;
+
+        let info = jobinfo_for_pathid(&fixture.db, pathid).await?.unwrap();
+        assert_eq!(info.availability, Some((5, 10)));
+
+        // Complete (unverified) blob reports available_bytes == total_bytes.
+        let txn = fixture.db.begin_write()?;
+        {
+            let tree = txn.read_tree()?;
+            let mut blobs = txn.write_blobs()?;
+            blobs.extend_cache_status(
+                &tree,
+                &path,
+                &Version::Indexed(VERSION_1),
+                &ByteRanges::single(0, 10),
+            )?;
+        }
+        txn.commit()?;
+
+        let info = jobinfo_for_pathid(&fixture.db, pathid).await?.unwrap();
+        assert_eq!(info.availability, Some((10, 10)));
+
+        // A blob with a different hash is ignored and falls back to the cache entry.
+        let txn = fixture.db.begin_write()?;
+        {
+            let marks = txn.read_marks()?;
+            let mut tree = txn.write_tree()?;
+            let mut blobs = txn.write_blobs()?;
+            blobs.create(&mut tree, &marks, &path, &VERSION_2, 99)?;
+            blobs.extend_cache_status(
+                &tree,
+                &path,
+                &Version::Indexed(VERSION_2),
+                &ByteRanges::single(0, 50),
+            )?;
+        }
+        txn.commit()?;
+
+        let info = jobinfo_for_pathid(&fixture.db, pathid).await?.unwrap();
+        assert_eq!(info.availability, Some((0, 10)));
+
+        // A job with neither a matching blob nor a matching cache entry reports (0, 0).
+        let orphan_path = Path::parse("orphan")?;
+        let txn = fixture.db.begin_write()?;
+        let orphan_pathid = {
+            let mut tree = txn.write_tree()?;
+            let mut jobs = txn.write_jobs()?;
+            let pathid = tree.setup(&orphan_path)?;
+            jobs.setup_job(
+                &mut tree,
+                pathid,
+                Some(download_job(&orphan_path, VERSION_1)),
+            )?;
+            pathid
+        };
+        txn.commit()?;
+
+        let info = jobinfo_for_pathid(&fixture.db, orphan_pathid)
+            .await?
+            .unwrap();
+        assert_eq!(info.availability, None);
 
         Ok(())
     }
@@ -1407,7 +1571,10 @@ mod tests {
         ));
         drop(txn);
 
-        assert_eq!(jobinfo_for_pathid(&fixture.db, internal_pathid).await?, None);
+        assert_eq!(
+            jobinfo_for_pathid(&fixture.db, internal_pathid).await?,
+            None
+        );
         assert_eq!(jobinfo_for_pathid(&fixture.db, PathId(999)).await?, None);
 
         Ok(())

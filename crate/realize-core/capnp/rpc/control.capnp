@@ -108,6 +108,12 @@ struct JobInfo {
   #
   # If 0 and failure_count > 0, the job won't be retried.
   backoff @6: UInt64;
+
+  # Total size of the file in bytes. 0 if unknown.
+  totalBytes @7: UInt64;
+
+  # Number of bytes already available locally for this job's target version.
+  availableBytes @8: UInt64;
 }
 
 enum TransferState {

@@ -113,6 +113,10 @@ pub(crate) fn fill_job_info(
     dest.set_state(fill_transfer_state(state));
     dest.set_failure_count(source.failure_count);
     dest.set_backoff(source.backoff.map(|t| t.as_secs()).unwrap_or(0));
+    if let Some((avail, total)) = &source.availability {
+        dest.set_total_bytes(*total);
+        dest.set_available_bytes(*avail);
+    }
 }
 
 pub(crate) fn fill_transfer_state(state: TransferState) -> control_capnp::TransferState {
@@ -505,6 +509,7 @@ mod tests {
                     job: Job::Download(Path::parse("file.bin")?, hash.clone()),
                     failure_count: 0,
                     backoff: None,
+                    availability: None,
                 },
                 TransferState::Idle,
                 control_capnp::TransferState::Idle,
@@ -518,6 +523,7 @@ mod tests {
                     job: Job::Download(Path::parse("dir/nested/file.bin")?, Hash([0x12; 32])),
                     failure_count: 3,
                     backoff: Some(UnixTime::from_secs(1_700_000_000)),
+                    availability: Some((256, 1024)),
                 },
                 TransferState::Pending,
                 control_capnp::TransferState::Pending,
@@ -531,6 +537,7 @@ mod tests {
                     job: Job::Download(Path::root(), Hash([0xff; 32])),
                     failure_count: u32::MAX,
                     backoff: Some(UnixTime::from_secs(u64::MAX)),
+                    availability: Some((u64::MAX, u64::MAX)),
                 },
                 TransferState::Running,
                 control_capnp::TransferState::Running,
@@ -554,6 +561,15 @@ mod tests {
             assert_eq!(reader.get_state()?, expected_state);
             assert_eq!(reader.get_failure_count(), info.failure_count);
             assert_eq!(reader.get_backoff(), expected_backoff);
+
+            assert_eq!(
+                if reader.get_total_bytes() != 0 {
+                    Some((reader.get_available_bytes(), reader.get_total_bytes()))
+                } else {
+                    None
+                },
+                info.availability
+            );
         }
 
         Ok(())
@@ -578,6 +594,7 @@ mod tests {
                 job: Job::Download(Path::parse("a")?, Hash([1; 32])),
                 failure_count: 1,
                 backoff,
+                availability: Some((128, 512)),
             };
             let mut message = capnp::message::Builder::new_default();
             let builder = message.init_root::<control_capnp::job_info::Builder>();
