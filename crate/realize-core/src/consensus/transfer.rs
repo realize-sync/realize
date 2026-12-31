@@ -42,7 +42,7 @@ impl Transfer {
     }
 
     /// Subscribe to [TransferNotification]s.
-    fn subscribe(&self) -> broadcast::Receiver<TransferNotification> {
+    pub(crate) fn subscribe(&self) -> broadcast::Receiver<TransferNotification> {
         self.inner.subscribe()
     }
 

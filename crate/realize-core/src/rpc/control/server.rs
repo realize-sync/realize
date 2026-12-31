@@ -8,34 +8,127 @@ use super::control_capnp::control::{
     ListAttrResults, ListPeersParams, ListPeersResults, RemoveArenaParams, RemoveArenaResults,
     SetAttrParams, SetAttrResults, TransferParams, TransferResults,
 };
+use super::control_capnp::transfer;
 use crate::consensus::transfer::Transfer;
-use crate::rpc::control::control_capnp::transfer;
-use crate::rpc::{Household, household::ConnectionStatus};
+use crate::consensus::types::{TransferNotification, TransferState};
+use crate::rpc::Household;
+use crate::rpc::household::ConnectionStatus;
 use capnp::capability::Promise;
-use realize_storage::{Job, JobInfo, PathId, SanityCheck, Storage, StorageError};
+use realize_storage::{Job, JobId, JobInfo, PathId, SanityCheck, Storage, StorageError};
 use realize_types::{Arena, Hash, Path, Peer};
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::rc::Rc;
 use std::sync::Arc;
+use tokio::sync::broadcast;
+use tokio::task::LocalSet;
+use tokio_util::sync::{CancellationToken, DropGuard};
+
+/// Tracks the latest non-idle [TransferState] of each job on the [LocalSet]
+/// thread from [TransferNotification] broadcasts.
+struct TransferStates {
+    states: RefCell<HashMap<(Arena, JobId), TransferState>>,
+    _guard: DropGuard,
+}
+
+impl TransferStates {
+    /// Spawn a local task that updates job states from `rx`.
+    ///
+    /// The background task exits when all [Rc] references to the returned
+    /// tracker are dropped or when `rx` is closed.
+    fn spawn(local: &LocalSet, mut rx: broadcast::Receiver<TransferNotification>) -> Rc<Self> {
+        let shutdown = CancellationToken::new();
+        let tracker = Rc::new(Self {
+            states: RefCell::new(HashMap::new()),
+            _guard: shutdown.clone().drop_guard(),
+        });
+        let weak = Rc::downgrade(&tracker);
+
+        local.spawn_local(async move {
+            loop {
+                let notif = tokio::select! {
+                    _ = shutdown.cancelled() => break,
+                    res = rx.recv() => match res {
+                        Ok(notif) => notif,
+                        Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                            log::debug!(
+                                "Transfer notification receiver lagged by {skipped} messages"
+                            );
+                            continue;
+                        }
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    },
+                };
+
+                let Some(tracker) = weak.upgrade() else {
+                    break;
+                };
+                tracker.apply(&notif);
+            }
+        });
+
+        tracker
+    }
+
+    /// Apply a single [TransferNotification] to the state map.
+    ///
+    /// Jobs reaching [TransferState::Idle] are removed from the map since
+    /// `Idle` is the default state.
+    fn apply(&self, notif: &TransferNotification) {
+        let key = notif.global_job_id();
+        let mut states = self.states.borrow_mut();
+        match notif {
+            TransferNotification::Idle { .. } => {
+                states.remove(&key);
+            }
+            TransferNotification::Pending { .. } => {
+                states.insert(key, TransferState::Pending);
+            }
+            TransferNotification::Start { .. }
+            | TransferNotification::UpdateAction { .. }
+            | TransferNotification::UpdateByteCount { .. } => {
+                states.insert(key, TransferState::Running);
+            }
+            TransferNotification::Stop { .. } => {
+                states.insert(key, TransferState::Stopped);
+            }
+        }
+    }
+
+    /// Return the tracked state for `(arena, job_id)`, defaulting to
+    /// [TransferState::Idle].
+    fn get(&self, arena: Arena, job_id: JobId) -> TransferState {
+        self.states
+            .borrow()
+            .get(&(arena, job_id))
+            .copied()
+            .unwrap_or(TransferState::Idle)
+    }
+}
 
 #[derive(Clone)]
 pub(crate) struct ControlServer {
     storage: Arc<Storage>,
     household: Arc<Household>,
     transfer: Arc<Transfer>,
+    transfer_states: Rc<TransferStates>,
 }
 
 impl ControlServer {
     pub(crate) fn new(
+        local: &LocalSet,
         storage: &Arc<Storage>,
         household: &Arc<Household>,
         transfer: &Arc<Transfer>,
     ) -> ControlServer {
+        let transfer_states = TransferStates::spawn(local, transfer.subscribe());
         Self {
             storage: Arc::clone(storage),
             household: Arc::clone(household),
             transfer: Arc::clone(transfer),
+            transfer_states,
         }
     }
 
@@ -52,9 +145,12 @@ impl control::Server for ControlServer {
     ) -> Promise<(), capnp::Error> {
         let transfer = Arc::clone(&self.transfer);
         let storage = Arc::clone(&self.storage);
-        results
-            .get()
-            .set_transfer(capnp_rpc::new_client(TransferServer { transfer, storage }));
+        let states = Rc::clone(&self.transfer_states);
+        results.get().set_transfer(capnp_rpc::new_client(TransferServer {
+            transfer,
+            storage,
+            states,
+        }));
 
         Promise::ok(())
     }
@@ -340,6 +436,7 @@ fn fill_issue(
 struct TransferServer {
     transfer: Arc<Transfer>,
     storage: Arc<Storage>,
+    states: Rc<TransferStates>,
 }
 
 impl transfer::Server for TransferServer {
@@ -378,6 +475,7 @@ impl transfer::Server for TransferServer {
         mut results: transfer::AllJobsResults,
     ) -> Promise<(), capnp::Error> {
         let storage = Arc::clone(&self.storage);
+        let states = Rc::clone(&self.states);
         Promise::from_future(async move {
             let mut all_jobs = Vec::new();
             for arena in storage.arenas() {
@@ -390,7 +488,8 @@ impl transfer::Server for TransferServer {
 
             let mut job_list = results.get().init_jobs(all_jobs.len() as u32);
             for (i, job_info) in all_jobs.into_iter().enumerate() {
-                fill_job_info(&job_info, job_list.reborrow().get(i as u32));
+                let state = states.get(job_info.arena, job_info.jobid);
+                fill_job_info(&job_info, state, job_list.reborrow().get(i as u32));
             }
 
             Ok(())
@@ -403,6 +502,7 @@ impl transfer::Server for TransferServer {
         mut results: transfer::GetJobResults,
     ) -> Promise<(), capnp::Error> {
         let storage = Arc::clone(&self.storage);
+        let states = Rc::clone(&self.states);
         Promise::from_future(async move {
             let params = params.get()?;
             let arena = parse_arena(params.get_arena()?)?;
@@ -413,7 +513,8 @@ impl transfer::Server for TransferServer {
                 .await
                 .map_err(from_storage_err)?
             {
-                fill_job_info(&job_info, results.get().init_job());
+                let state = states.get(job_info.arena, job_info.jobid);
+                fill_job_info(&job_info, state, results.get().init_job());
             }
 
             Ok(())
@@ -429,11 +530,25 @@ impl transfer::Server for TransferServer {
     }
 }
 
-fn fill_job_info(source: &JobInfo, mut dest: control_capnp::job_info::Builder<'_>) {
+fn fill_job_info(
+    source: &JobInfo,
+    state: TransferState,
+    mut dest: control_capnp::job_info::Builder<'_>,
+) {
     dest.set_arena(source.arena.as_str());
     dest.set_pathid(source.pathid.as_u64());
     dest.set_id(source.jobid.as_u64());
     fill_job(&source.job, dest.reborrow().init_job());
+    dest.set_state(to_capnp_transfer_state(state));
+}
+
+fn to_capnp_transfer_state(state: TransferState) -> control_capnp::TransferState {
+    match state {
+        TransferState::Idle => control_capnp::TransferState::Idle,
+        TransferState::Pending => control_capnp::TransferState::Pending,
+        TransferState::Running => control_capnp::TransferState::Running,
+        TransferState::Stopped => control_capnp::TransferState::Stopped,
+    }
 }
 
 fn fill_job(job: &Job, mut builder: control_capnp::job::Builder<'_>) {
@@ -474,21 +589,19 @@ fn parse_peer(reader: capnp::text::Reader<'_>) -> Result<Peer, capnp::Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::consensus::types::TransferNotification;
+    use crate::consensus::types::JobAction;
     use crate::rpc::control::client;
     use crate::rpc::testing::{self, HouseholdFixture};
     use crate::rpc::{PeerStatus, result_capnp};
     use assert_fs::TempDir;
     use assert_fs::prelude::PathChild;
     use realize_network::unixsocket;
-    use realize_storage::{JobId, Mark, Notification};
+    use realize_storage::{JobStatus, Mark, Notification};
     use realize_types::{Peer, UnixTime};
     use std::collections::BTreeSet;
     use std::path::PathBuf;
     use std::time::{Duration, Instant};
     use tokio::sync::mpsc;
-    use tokio::task::LocalSet;
-    use tokio_util::sync::CancellationToken;
 
     #[derive(Clone, PartialEq, Debug)]
     enum TransferUpdates {
@@ -551,7 +664,7 @@ mod tests {
             let storage = self.inner.storage(peer)?;
             let household = self.inner.household(local, peer)?;
             let transfer = self.inner.transfer(peer)?;
-            let server = ControlServer::new(storage, &household, &transfer);
+            let server = ControlServer::new(local, storage, &household, &transfer);
 
             let sockpath = self
                 .tempdir
@@ -1529,6 +1642,422 @@ mod tests {
                 req.get().set_pathid(jobs[0].pathid.as_u64());
                 let res = req.send().promise.await;
                 assert!(res.is_err());
+
+                Ok::<(), anyhow::Error>(())
+            })
+            .await?;
+
+        Ok(())
+    }
+
+    fn parse_transfer_state(state: control_capnp::TransferState) -> TransferState {
+        match state {
+            control_capnp::TransferState::Idle => TransferState::Idle,
+            control_capnp::TransferState::Pending => TransferState::Pending,
+            control_capnp::TransferState::Running => TransferState::Running,
+            control_capnp::TransferState::Stopped => TransferState::Stopped,
+        }
+    }
+
+    fn read_job_info_with_state(
+        reader: control_capnp::job_info::Reader<'_>,
+    ) -> anyhow::Result<(JobInfo, TransferState)> {
+        let info = read_job_info(reader)?;
+        let state = parse_transfer_state(reader.get_state()?);
+        Ok((info, state))
+    }
+
+    async fn read_all_jobs_with_state(
+        transfer: &transfer::Client,
+    ) -> anyhow::Result<Vec<(JobInfo, TransferState)>> {
+        let res = transfer.all_jobs_request().send().promise.await?;
+        let jobs = res.get()?.get_jobs()?;
+        let mut out = Vec::with_capacity(jobs.len() as usize);
+        for i in 0..jobs.len() {
+            out.push(read_job_info_with_state(jobs.get(i))?);
+        }
+        Ok(out)
+    }
+
+    async fn read_get_job_with_state(
+        transfer: &transfer::Client,
+        arena: Arena,
+        pathid: PathId,
+    ) -> anyhow::Result<Option<(JobInfo, TransferState)>> {
+        let mut req = transfer.get_job_request();
+        req.get().set_arena(arena.as_str());
+        req.get().set_pathid(pathid.as_u64());
+        let res = req.send().promise.await?;
+        if res.get()?.has_job() {
+            Ok(Some(read_job_info_with_state(res.get()?.get_job()?)?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    #[tokio::test]
+    async fn transfer_states_tracks_lifecycle() -> anyhow::Result<()> {
+        let local = LocalSet::new();
+        let (tx, rx) = broadcast::channel(16);
+        let states = TransferStates::spawn(&local, rx);
+        let arena1 = Arena::from("arena1");
+        let arena2 = Arena::from("arena2");
+        let job1 = JobId(1);
+        let job2 = JobId(2);
+
+        local
+            .run_until(async move {
+                assert_eq!(states.get(arena1, job1), TransferState::Idle);
+                assert!(states.states.borrow().is_empty());
+
+                // Pending
+                tx.send(TransferNotification::Pending {
+                    arena: arena1,
+                    job_id: job1,
+                })?;
+                tx.send(TransferNotification::Pending {
+                    arena: arena2,
+                    job_id: job2,
+                })?;
+                tokio::task::yield_now().await;
+                assert_eq!(states.get(arena1, job1), TransferState::Pending);
+                assert_eq!(states.get(arena2, job2), TransferState::Pending);
+                assert_eq!(states.states.borrow().len(), 2);
+
+                // Start + progress updates keep job1 Running
+                tx.send(TransferNotification::Start {
+                    arena: arena1,
+                    job_id: job1,
+                })?;
+                tokio::task::yield_now().await;
+                assert_eq!(states.get(arena1, job1), TransferState::Running);
+
+                tx.send(TransferNotification::UpdateAction {
+                    arena: arena1,
+                    job_id: job1,
+                    action: JobAction::Download,
+                })?;
+                tx.send(TransferNotification::UpdateByteCount {
+                    arena: arena1,
+                    job_id: job1,
+                    current_bytes: 50,
+                    total_bytes: 100,
+                })?;
+                tokio::task::yield_now().await;
+                assert_eq!(states.get(arena1, job1), TransferState::Running);
+
+                // Stop
+                tx.send(TransferNotification::Stop {
+                    arena: arena1,
+                    job_id: job1,
+                    progress: JobStatus::Failed,
+                })?;
+                tokio::task::yield_now().await;
+                assert_eq!(states.get(arena1, job1), TransferState::Stopped);
+                assert_eq!(states.get(arena2, job2), TransferState::Pending);
+
+                // Retry: Stopped -> Pending
+                tx.send(TransferNotification::Pending {
+                    arena: arena1,
+                    job_id: job1,
+                })?;
+                tokio::task::yield_now().await;
+                assert_eq!(states.get(arena1, job1), TransferState::Pending);
+
+                // Idle removes entries from map
+                tx.send(TransferNotification::Idle {
+                    arena: arena1,
+                    job_id: job1,
+                })?;
+                tokio::task::yield_now().await;
+                assert_eq!(states.get(arena1, job1), TransferState::Idle);
+                assert_eq!(states.states.borrow().len(), 1);
+                assert!(!states.states.borrow().contains_key(&(arena1, job1)));
+
+                tx.send(TransferNotification::Idle {
+                    arena: arena2,
+                    job_id: job2,
+                })?;
+                tokio::task::yield_now().await;
+                assert_eq!(states.get(arena2, job2), TransferState::Idle);
+                assert!(states.states.borrow().is_empty());
+
+                // Dropping states cancels the background task.
+                drop(states);
+                Ok::<(), anyhow::Error>(())
+            })
+            .await?;
+
+        // Background task should exit promptly once TransferStates is dropped.
+        tokio::time::timeout(Duration::from_secs(1), local).await?;
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn transfer_states_recovers_after_lag() -> anyhow::Result<()> {
+        let local = LocalSet::new();
+        let (tx, rx) = broadcast::channel(2);
+        let states = TransferStates::spawn(&local, rx);
+        let arena = Arena::from("arena1");
+
+        // Overflow the channel before the local task runs.
+        for i in 1..=5 {
+            tx.send(TransferNotification::Pending {
+                arena,
+                job_id: JobId(i),
+            })?;
+        }
+
+        local
+            .run_until(async move {
+                tokio::task::yield_now().await;
+
+                tx.send(TransferNotification::Start {
+                    arena,
+                    job_id: JobId(5),
+                })?;
+                tokio::task::yield_now().await;
+
+                assert_eq!(states.get(arena, JobId(5)), TransferState::Running);
+
+                Ok::<(), anyhow::Error>(())
+            })
+            .await?;
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn transfer_server_reports_states_from_notifications() -> anyhow::Result<()> {
+        let fixture = Fixture::setup().await?;
+        let arena1 = HouseholdFixture::test_arena();
+        let arena2 = Arena::from("secondarena");
+        let peer = HouseholdFixture::a();
+        let local = LocalSet::new();
+        let storage = fixture.inner.storage(peer)?;
+        let _household = fixture.inner.household(&local, peer)?;
+        let transfer_obj = fixture.inner.transfer(peer)?;
+        transfer_obj.set_enabled(false);
+
+        let arena2_dir = TempDir::new()?;
+        storage.create_arena(arena2, arena2_dir.path()).await?;
+        storage.set_arena_mark(arena1, Mark::Keep).await?;
+        storage.set_arena_mark(arena2, Mark::Keep).await?;
+
+        storage
+            .update(
+                Peer::from("other"),
+                Notification::Add {
+                    arena: arena1,
+                    index: 1,
+                    path: Path::parse("foo")?,
+                    mtime: UnixTime::from_secs(1234567890),
+                    size: 100,
+                    hash: Hash([1; 32]),
+                },
+            )
+            .await?;
+        storage
+            .update(
+                Peer::from("other"),
+                Notification::Add {
+                    arena: arena2,
+                    index: 1,
+                    path: Path::parse("bar")?,
+                    mtime: UnixTime::from_secs(1234567891),
+                    size: 200,
+                    hash: Hash([2; 32]),
+                },
+            )
+            .await?;
+
+        let job1 = storage.all_jobs(arena1).await?.remove(0);
+        let job2 = storage.all_jobs(arena2).await?.remove(0);
+
+        let (tx, rx) = broadcast::channel(16);
+        let states = TransferStates::spawn(&local, rx);
+        let transfer_client: transfer::Client = capnp_rpc::new_client(TransferServer {
+            transfer: Arc::clone(&transfer_obj),
+            storage: Arc::clone(storage),
+            states: Rc::clone(&states),
+        });
+
+        local
+            .run_until(async move {
+                // Default state is Idle before any notification arrives.
+                let jobs = read_all_jobs_with_state(&transfer_client).await?;
+                assert_unordered::assert_eq_unordered!(
+                    vec![
+                        (job1.clone(), TransferState::Idle),
+                        (job2.clone(), TransferState::Idle),
+                    ],
+                    jobs
+                );
+                assert_eq!(
+                    read_get_job_with_state(&transfer_client, arena1, job1.pathid).await?,
+                    Some((job1.clone(), TransferState::Idle))
+                );
+
+                // Pending on job1 only.
+                tx.send(TransferNotification::Pending {
+                    arena: job1.arena,
+                    job_id: job1.jobid,
+                })?;
+                tokio::task::yield_now().await;
+
+                let jobs = read_all_jobs_with_state(&transfer_client).await?;
+                assert_unordered::assert_eq_unordered!(
+                    vec![
+                        (job1.clone(), TransferState::Pending),
+                        (job2.clone(), TransferState::Idle),
+                    ],
+                    jobs
+                );
+                assert_eq!(
+                    read_get_job_with_state(&transfer_client, arena1, job1.pathid).await?,
+                    Some((job1.clone(), TransferState::Pending))
+                );
+
+                // Start job1 (Running) and Pending job2.
+                tx.send(TransferNotification::Start {
+                    arena: job1.arena,
+                    job_id: job1.jobid,
+                })?;
+                tx.send(TransferNotification::Pending {
+                    arena: job2.arena,
+                    job_id: job2.jobid,
+                })?;
+                tokio::task::yield_now().await;
+
+                let jobs = read_all_jobs_with_state(&transfer_client).await?;
+                assert_unordered::assert_eq_unordered!(
+                    vec![
+                        (job1.clone(), TransferState::Running),
+                        (job2.clone(), TransferState::Pending),
+                    ],
+                    jobs
+                );
+                assert_eq!(
+                    read_get_job_with_state(&transfer_client, arena1, job1.pathid).await?,
+                    Some((job1.clone(), TransferState::Running))
+                );
+                assert_eq!(
+                    read_get_job_with_state(&transfer_client, arena2, job2.pathid).await?,
+                    Some((job2.clone(), TransferState::Pending))
+                );
+
+                // Stop job1 (Stopped) and Idle job2 (removed from map, defaults to Idle).
+                tx.send(TransferNotification::Stop {
+                    arena: job1.arena,
+                    job_id: job1.jobid,
+                    progress: JobStatus::Failed,
+                })?;
+                tx.send(TransferNotification::Idle {
+                    arena: job2.arena,
+                    job_id: job2.jobid,
+                })?;
+                tokio::task::yield_now().await;
+
+                let jobs = read_all_jobs_with_state(&transfer_client).await?;
+                assert_unordered::assert_eq_unordered!(
+                    vec![
+                        (job1.clone(), TransferState::Stopped),
+                        (job2.clone(), TransferState::Idle),
+                    ],
+                    jobs
+                );
+                assert_eq!(
+                    read_get_job_with_state(&transfer_client, arena1, job1.pathid).await?,
+                    Some((job1.clone(), TransferState::Stopped))
+                );
+                assert_eq!(
+                    read_get_job_with_state(&transfer_client, arena2, job2.pathid).await?,
+                    Some((job2.clone(), TransferState::Idle))
+                );
+                assert_eq!(states.states.borrow().len(), 1);
+
+                Ok::<(), anyhow::Error>(())
+            })
+            .await?;
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn transfer_real_notifications_update_job_state() -> anyhow::Result<()> {
+        let fixture = Fixture::setup().await?;
+        let arena = HouseholdFixture::test_arena();
+        let peer = HouseholdFixture::a();
+        let local = LocalSet::new();
+        let storage = fixture.inner.storage(peer)?;
+        let sockpath = fixture.bind_server(&local, peer).await?;
+
+        local
+            .run_until(async move {
+                let control = client::connect(&sockpath).await?;
+                let transfer = client::get_transfer(&control).await?;
+
+                // Keep transfer disabled so the picked-up job stays Pending.
+                transfer.shutdown_request().send().promise.await?;
+                storage.set_arena_mark(arena, Mark::Keep).await?;
+
+                let path = Path::parse("foo")?;
+                let hash = Hash([1; 32]);
+                storage
+                    .update(
+                        Peer::from("other"),
+                        Notification::Add {
+                            arena,
+                            index: 1,
+                            path: path.clone(),
+                            mtime: UnixTime::from_secs(1234567890),
+                            size: 100,
+                            hash: hash.clone(),
+                        },
+                    )
+                    .await?;
+
+                // Wait for Transfer to pick up the job and broadcast Pending.
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let job = loop {
+                    let jobs = read_all_jobs_with_state(&transfer).await?;
+                    if let [(job, TransferState::Pending)] = jobs.as_slice() {
+                        break job.clone();
+                    }
+                    anyhow::ensure!(
+                        Instant::now() < deadline,
+                        "timed out waiting for job to become Pending; got {jobs:?}"
+                    );
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                };
+
+                assert_eq!(job.arena, arena);
+                assert_eq!(job.job, Job::Download(path.clone(), hash.clone()));
+                assert_eq!(
+                    read_get_job_with_state(&transfer, arena, job.pathid).await?,
+                    Some((job.clone(), TransferState::Pending))
+                );
+
+                // Removing the file cancels the job.
+                storage
+                    .update(
+                        Peer::from("other"),
+                        Notification::Remove {
+                            arena,
+                            index: 2,
+                            path,
+                            old_hash: hash,
+                        },
+                    )
+                    .await?;
+
+                let jobs = read_all_jobs_with_state(&transfer).await?;
+                assert_eq!(jobs, vec![]);
+                assert_eq!(
+                    read_get_job_with_state(&transfer, arena, job.pathid).await?,
+                    None
+                );
 
                 Ok::<(), anyhow::Error>(())
             })

@@ -102,6 +102,14 @@ struct JobInfo {
   pathid @1: UInt64;
   id @2: UInt64;
   job @3: Job;
+  state @4: TransferState;
+}
+
+enum TransferState {
+  idle @0;
+  pending @1;
+  running @2;
+  stopped @3;
 }
 
 struct ByteProgress {

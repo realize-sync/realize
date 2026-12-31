@@ -107,7 +107,8 @@ impl SetupHelper {
         };
 
         let token = CancellationToken::new();
-        let control_server = ControlServer::new(&self.storage, &self.household, &self.transfer);
+        let control_server =
+            ControlServer::new(local, &self.storage, &self.household, &self.transfer);
         unixsocket::bind(
             local,
             path.as_ref(),
