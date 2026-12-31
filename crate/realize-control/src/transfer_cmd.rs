@@ -1,7 +1,8 @@
-use crate::output::{Output, OutputMode};
+use crate::output::{Output, OutputMode, StyledObjectExt};
 use anyhow::Result;
+use indicatif::HumanBytes;
 use realize_core::rpc::control::client;
-use realize_core::rpc::control::control_capnp;
+use realize_core::rpc::control::control_capnp::{self, TransferState};
 
 /// Execute the transfer start command
 pub(crate) async fn execute_transfer_start(
@@ -41,4 +42,49 @@ pub(crate) async fn execute_transfer_is_running(
     } else {
         Ok(0)
     }
+}
+
+/// Execute the transfer list command
+pub(crate) async fn execute_transfer_list(
+    control: &control_capnp::control::Client,
+    output: &Output,
+) -> Result<i32> {
+    let transfer = client::get_transfer(&control).await?;
+    let res = transfer.all_jobs_request().send().promise.await?;
+    let jobs = res.get()?.get_jobs()?;
+    if jobs.len() == 0 {
+        output.print_info("No transfer jobs");
+        return Ok(0);
+    }
+
+    for i in 0..jobs.len() {
+        let job = jobs.get(i);
+        let arena = job.get_arena()?.to_str()?;
+        let path = job.get_job()?.get_path()?.to_str()?;
+        let status = match job.get_state()? {
+            TransferState::Idle | TransferState::Pending => {
+                if job.get_failure_count() == 0 {
+                    output.for_stdout("Pending").progress()
+                } else if job.get_backoff() == 0 {
+                    output.for_stdout("Failed").error()
+                } else {
+                    output.for_stdout("Retry").warn()
+                }
+            }
+            TransferState::Running => output.for_stdout("Download").progress(),
+        };
+        let progress = if job.get_total_bytes() > 0 {
+            let total = HumanBytes(job.get_total_bytes());
+            let avail = HumanBytes(job.get_available_bytes());
+            let percent = (job.get_available_bytes() * 100) / job.get_total_bytes();
+
+            format!(" {percent:>3}% [{avail}/{total}]")
+        } else {
+            "".to_string()
+        };
+
+        output.print_info(format!("{status:<9} [{arena}]/{path}{progress}"));
+    }
+
+    Ok(0)
 }

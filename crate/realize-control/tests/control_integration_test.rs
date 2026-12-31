@@ -177,7 +177,7 @@ async fn transfer_is_running_quiet() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
-async fn peer_query() -> anyhow::Result<()> {
+async fn peer_list() -> anyhow::Result<()> {
     let local = LocalSet::new();
     let fixture = Fixture::setup(&local).await?;
 
@@ -511,6 +511,32 @@ async fn set_get_list_arena_attr() -> anyhow::Result<()> {
             let outstr = str::from_utf8(&output.stdout)?;
             assert!(outstr.contains("[myarena]: "), "{output:?}");
             assert!(outstr.contains(", quota"), "{output:?}");
+
+            Ok::<_, anyhow::Error>(())
+        })
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn transfer_list() -> anyhow::Result<()> {
+    let local = LocalSet::new();
+    let fixture = Fixture::setup(&local).await?;
+
+    local
+        .run_until(async move {
+            let output = fixture
+                .control_command(&["transfer", "list"])?
+                .output()
+                .await?;
+
+            assert!(
+                output.status.success(),
+                "Control command failed: {output:?}"
+            );
+
+            let output_str = String::from_utf8(output.stdout)?;
+            assert_eq!("No transfer jobs\n", output_str);
 
             Ok::<_, anyhow::Error>(())
         })

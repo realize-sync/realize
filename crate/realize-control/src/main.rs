@@ -69,6 +69,8 @@ enum TransferCommands {
     /// In quiet mode, print nothing and exit with status 10 if
     /// transfer is not running.
     IsRunning,
+    /// List transfer jobs
+    List,
 }
 
 #[derive(Subcommand, Debug)]
@@ -226,6 +228,9 @@ async fn execute(cli: Cli, output: &Output) -> anyhow::Result<i32> {
                     }
                     TransferCommands::IsRunning => {
                         transfer_cmd::execute_transfer_is_running(&control, output).await
+                    }
+                    TransferCommands::List => {
+                        transfer_cmd::execute_transfer_list(&control, output).await
                     }
                 },
 

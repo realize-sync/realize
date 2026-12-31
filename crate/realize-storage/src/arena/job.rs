@@ -100,13 +100,13 @@ fn job_byte_counts(
         let available_bytes = ByteRanges::single(0, blob.size)
             .intersection(&blob.available_ranges)
             .bytecount();
-        return Ok(Some((blob.size, available_bytes)));
+        return Ok(Some((available_bytes, blob.size)));
     }
 
     if let Some(file) = cache.file_at_pathid(pathid)?
         && file.version.matches_hash(hash)
     {
-        return Ok(Some((file.size, 0)));
+        return Ok(Some((0, file.size)));
     }
 
     Ok(None)

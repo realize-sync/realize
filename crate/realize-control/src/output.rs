@@ -150,7 +150,7 @@ impl Output {
 }
 
 /// Extends StyledObject with application-specific styles.
-trait StyledObjectExt<T: AsRef<str>> {
+pub(crate) trait StyledObjectExt<T: AsRef<str>> {
     fn success(self) -> StyledObject<T>;
     fn warn(self) -> StyledObject<T>;
     fn progress(self) -> StyledObject<T>;
