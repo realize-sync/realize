@@ -26,7 +26,8 @@ pub(crate) async fn all_jobinfos(db: &Arc<ArenaDatabase>) -> Result<Vec<JobInfo>
             if let JobTableEntry {
                 jobid,
                 job: StorageJob::External(job),
-                ..
+                failure_count,
+                backoff,
             } = entry
             {
                 ret.push(JobInfo {
@@ -34,6 +35,8 @@ pub(crate) async fn all_jobinfos(db: &Arc<ArenaDatabase>) -> Result<Vec<JobInfo>
                     pathid,
                     jobid,
                     job,
+                    failure_count,
+                    backoff,
                 });
             }
         }
@@ -53,7 +56,8 @@ pub(crate) async fn jobinfo_for_pathid(
         if let Some(JobTableEntry {
             jobid,
             job: StorageJob::External(job),
-            ..
+            failure_count,
+            backoff,
         }) = jobs.get_at_pathid(pathid)?
         {
             Ok(Some(JobInfo {
@@ -61,6 +65,8 @@ pub(crate) async fn jobinfo_for_pathid(
                 pathid,
                 jobid,
                 job,
+                failure_count,
+                backoff,
             }))
         } else {
             Ok(None)
@@ -1254,13 +1260,24 @@ mod tests {
         let fixture = Fixture::setup()?;
         let path1 = Path::parse("file1")?;
         let path2 = Path::parse("file2")?;
-        let internal_path = Path::parse("file3")?;
+        let path3 = Path::parse("file3")?;
+        let internal_path = Path::parse("file4")?;
 
         let txn = fixture.db.begin_write()?;
         let pathid1 = fixture.create_file(&txn, &path1)?;
         let pathid2 = fixture.create_file(&txn, &path2)?;
+        let pathid3 = fixture.create_file(&txn, &path3)?;
         let internal_pathid = fixture.create_file_with_mark(&txn, &internal_path, Mark::Own)?;
         fixture.complete_download(&txn, &internal_path)?;
+        txn.commit()?;
+
+        let backoff = UnixTime::from_secs(1234567890);
+        let txn = fixture.db.begin_write()?;
+        {
+            let mut jobs = txn.write_jobs()?;
+            assert!(jobs.mark_failed(pathid2, JobId(2), Some(&backoff))?);
+            assert!(jobs.mark_failed(pathid3, JobId(3), None)?);
+        }
         txn.commit()?;
 
         // Verify the internal job exists in the job table.
@@ -1282,12 +1299,24 @@ mod tests {
                     pathid: pathid1,
                     jobid: JobId(1),
                     job: Job::Download(path1, VERSION_1),
+                    failure_count: 0,
+                    backoff: None,
                 },
                 JobInfo {
                     arena: fixture.db.arena(),
                     pathid: pathid2,
                     jobid: JobId(2),
                     job: Job::Download(path2, VERSION_1),
+                    failure_count: 1,
+                    backoff: Some(backoff),
+                },
+                JobInfo {
+                    arena: fixture.db.arena(),
+                    pathid: pathid3,
+                    jobid: JobId(3),
+                    job: Job::Download(path3, VERSION_1),
+                    failure_count: 1,
+                    backoff: None,
                 },
             ]
         );
@@ -1310,7 +1339,47 @@ mod tests {
                 arena: fixture.db.arena(),
                 pathid,
                 jobid: JobId(1),
+                job: Job::Download(path.clone(), VERSION_1),
+                failure_count: 0,
+                backoff: None,
+            })
+        );
+
+        // Failed job with backoff
+        let backoff = UnixTime::from_secs(1234567890);
+        let txn = fixture.db.begin_write()?;
+        assert!(
+            txn.write_jobs()?
+                .mark_failed(pathid, JobId(1), Some(&backoff))?
+        );
+        txn.commit()?;
+
+        assert_eq!(
+            jobinfo_for_pathid(&fixture.db, pathid).await?,
+            Some(JobInfo {
+                arena: fixture.db.arena(),
+                pathid,
+                jobid: JobId(1),
+                job: Job::Download(path.clone(), VERSION_1),
+                failure_count: 1,
+                backoff: Some(backoff),
+            })
+        );
+
+        // Abandoned job (failure_count > 0, backoff = None)
+        let txn = fixture.db.begin_write()?;
+        assert!(txn.write_jobs()?.mark_failed(pathid, JobId(1), None)?);
+        txn.commit()?;
+
+        assert_eq!(
+            jobinfo_for_pathid(&fixture.db, pathid).await?,
+            Some(JobInfo {
+                arena: fixture.db.arena(),
+                pathid,
+                jobid: JobId(1),
                 job: Job::Download(path, VERSION_1),
+                failure_count: 2,
+                backoff: None,
             })
         );
 

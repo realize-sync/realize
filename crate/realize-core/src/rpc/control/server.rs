@@ -539,6 +539,8 @@ fn fill_job_info(
     dest.set_id(source.jobid.as_u64());
     fill_job(&source.job, dest.reborrow().init_job());
     dest.set_state(to_capnp_transfer_state(state));
+    dest.set_failure_count(source.failure_count);
+    dest.set_backoff(source.backoff.map(|t| t.as_secs()).unwrap_or(0));
 }
 
 fn to_capnp_transfer_state(state: TransferState) -> control_capnp::TransferState {
@@ -594,7 +596,7 @@ mod tests {
     use assert_fs::TempDir;
     use assert_fs::prelude::PathChild;
     use realize_network::unixsocket;
-    use realize_storage::{JobStatus, Mark, Notification};
+    use realize_storage::{JobProcessor, JobStatus, Mark, Notification};
     use realize_types::{Peer, UnixTime};
     use std::collections::BTreeSet;
     use std::path::PathBuf;
@@ -1351,12 +1353,21 @@ mod tests {
         let job_reader = reader.get_job()?;
         let path = parse_path(job_reader.get_path()?)?;
         let hash = parse_hash(job_reader.get_hash()?)?;
+        let failure_count = reader.get_failure_count();
+        let backoff = reader.get_backoff();
+        let backoff = if backoff == 0 {
+            None
+        } else {
+            Some(UnixTime::from_secs(backoff))
+        };
 
         Ok(JobInfo {
             arena,
             pathid,
             jobid,
             job: Job::Download(path, hash),
+            failure_count,
+            backoff,
         })
     }
 
@@ -2055,6 +2066,147 @@ mod tests {
                     read_get_job_with_state(&transfer, arena, job.pathid).await?,
                     None
                 );
+
+                Ok::<(), anyhow::Error>(())
+            })
+            .await?;
+
+        Ok(())
+    }
+
+    #[test]
+    fn fill_job_info_populates_failure_count_and_backoff() -> anyhow::Result<()> {
+        let cases = [
+            (
+                JobInfo {
+                    arena: Arena::from("arena1"),
+                    pathid: PathId(10),
+                    jobid: JobId(1),
+                    job: Job::Download(Path::parse("fresh")?, Hash([1; 32])),
+                    failure_count: 0,
+                    backoff: None,
+                },
+                TransferState::Pending,
+            ),
+            (
+                JobInfo {
+                    arena: Arena::from("arena1"),
+                    pathid: PathId(11),
+                    jobid: JobId(2),
+                    job: Job::Download(Path::parse("retrying")?, Hash([2; 32])),
+                    failure_count: 3,
+                    backoff: Some(UnixTime::from_secs(1700000000)),
+                },
+                TransferState::Idle,
+            ),
+            (
+                JobInfo {
+                    arena: Arena::from("arena2"),
+                    pathid: PathId(12),
+                    jobid: JobId(3),
+                    job: Job::Download(Path::parse("abandoned")?, Hash([3; 32])),
+                    failure_count: 5,
+                    backoff: None,
+                },
+                TransferState::Idle,
+            ),
+        ];
+
+        for (expected_info, expected_state) in cases {
+            let mut message = capnp::message::Builder::new_default();
+            fill_job_info(
+                &expected_info,
+                expected_state,
+                message.init_root::<control_capnp::job_info::Builder>(),
+            );
+            let reader = message.get_root_as_reader::<control_capnp::job_info::Reader>()?;
+            assert_eq!(
+                read_job_info_with_state(reader)?,
+                (expected_info, expected_state)
+            );
+        }
+
+        Ok(())
+    }
+
+    struct FailingJobProcessor;
+
+    impl JobProcessor for FailingJobProcessor {
+        async fn process(
+            &self,
+            _arena: Arena,
+            _job_id: JobId,
+            _job: Job,
+        ) -> Result<JobStatus, anyhow::Error> {
+            Ok(JobStatus::Failed)
+        }
+    }
+
+    #[tokio::test]
+    async fn transfer_reports_failed_job_failure_count_and_backoff() -> anyhow::Result<()> {
+        let fixture = Fixture::setup().await?;
+        let arena = HouseholdFixture::test_arena();
+        let peer = HouseholdFixture::a();
+        let local = LocalSet::new();
+        let storage = fixture.inner.storage(peer)?;
+        let sockpath = fixture.bind_server(&local, peer).await?;
+
+        // Replace the Transfer job processor with one that always fails so the
+        // storage engine records a failure count and retry backoff.
+        let _guard = storage.set_job_processor(&Arc::new(FailingJobProcessor))?;
+
+        storage.set_arena_mark(arena, Mark::Keep).await?;
+        let path = Path::parse("failing")?;
+        let hash = Hash([9; 32]);
+        storage
+            .update(
+                Peer::from("other"),
+                Notification::Add {
+                    arena,
+                    index: 1,
+                    path: path.clone(),
+                    mtime: UnixTime::from_secs(1234567890),
+                    size: 100,
+                    hash: hash.clone(),
+                },
+            )
+            .await?;
+
+        local
+            .run_until(async move {
+                let control = client::connect(&sockpath).await?;
+                let transfer = client::get_transfer(&control).await?;
+
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let job = loop {
+                    let jobs = read_all_jobs(&transfer).await?;
+                    if let [job] = jobs.as_slice()
+                        && job.failure_count >= 1
+                        && job.backoff.is_some()
+                    {
+                        break job.clone();
+                    }
+                    anyhow::ensure!(
+                        Instant::now() < deadline,
+                        "timed out waiting for failed job with backoff; got {jobs:?}"
+                    );
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                };
+
+                assert_eq!(job.arena, arena);
+                assert_eq!(job.job, Job::Download(path, hash));
+                assert!(job.failure_count >= 1);
+                assert!(job.backoff.is_some());
+
+                let stored = storage.job_for_pathid(arena, job.pathid).await?;
+                assert_eq!(stored, Some(job.clone()));
+
+                let mut req = transfer.get_job_request();
+                req.get().set_arena(arena.as_str());
+                req.get().set_pathid(job.pathid.as_u64());
+                let res = req.send().promise.await?;
+                assert!(res.get()?.has_job());
+                assert_eq!(read_job_info(res.get()?.get_job()?)?, job);
 
                 Ok::<(), anyhow::Error>(())
             })

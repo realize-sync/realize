@@ -575,10 +575,20 @@ impl ByteConvertible<HistoryTableEntry> for HistoryTableEntry {
 /// Basic information about a job.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JobInfo {
+    /// Arena the job belongs to.
     pub arena: Arena,
+    /// Path identifier of the file the job applies to.
     pub pathid: PathId,
+    /// Unique identifier for the job.
     pub jobid: JobId,
+    /// The job to execute.
     pub job: Job,
+    /// Number of times the job failed.
+    pub failure_count: u32,
+    /// Don't retry until that time.
+    ///
+    /// If None and failure_count > 0, the job won't be retried.
+    pub backoff: Option<UnixTime>,
 }
 
 /// Some change the [super::engine::Engine] finds necessary.

@@ -103,6 +103,16 @@ struct JobInfo {
   id @2: UInt64;
   job @3: Job;
   state @4: TransferState;
+
+  # Number of times the job failed.
+  failureCount @5: UInt32;
+
+  # Don't retry until that time.
+  #
+  # Time is seconds since the beginning of the Unix epoch, or 0 if not set.
+  #
+  # If 0 and failure_count > 0, the job won't be retried.
+  backoff @6: UInt64;
 }
 
 enum TransferState {
