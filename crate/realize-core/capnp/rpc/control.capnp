@@ -45,7 +45,7 @@ interface Transfer {
   shutdown @2 () -> ();
   isRunning @3 () -> (running: Bool);
   allJobs @4 () -> (jobs: List(JobInfo)); # List pending, active and failed jobs.
-  getJob @5 (pathid: UInt64) -> (job: JobInfo); 
+  getJob @5 (arena: Text, pathid: UInt64) -> (job: JobInfo);
 
   interface Subscriber {
     notify @0 (notification: TransferNotification) -> stream;

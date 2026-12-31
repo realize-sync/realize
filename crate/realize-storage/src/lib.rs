@@ -1,7 +1,5 @@
 use crate::arena::db::ArenaDatabase;
-use crate::arena::types::JobInfo;
 use crate::config::WatcherConfig;
-use crate::types::PathId;
 use anyhow::Context;
 use arena::{ArenaStorage, reader, rsync};
 use config::StorageConfig;
@@ -30,12 +28,12 @@ pub use arena::engine::JobStatus;
 pub use arena::notifier::Notification;
 pub use arena::notifier::Progress;
 pub use arena::types::{
-    CacheStatus, DirMetadata, FileMetadata, FileRealm, Job, Mark, Metadata, RemoteAvailability,
-    Version,
+    CacheStatus, DirMetadata, FileMetadata, FileRealm, Job, JobInfo, Mark, Metadata,
+    RemoteAvailability, Version,
 };
 pub use error::{SanityCheck, StorageError};
 pub use global::fs::{FileContent, Filesystem, FsLoc};
-pub use types::{Inode, JobId};
+pub use types::{Inode, JobId, PathId};
 
 /// Processor for external jobs.
 pub trait JobProcessor: Sync + Send + 'static {

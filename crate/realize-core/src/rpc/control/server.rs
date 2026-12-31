@@ -12,7 +12,7 @@ use crate::consensus::transfer::Transfer;
 use crate::rpc::control::control_capnp::transfer;
 use crate::rpc::{Household, household::ConnectionStatus};
 use capnp::capability::Promise;
-use realize_storage::{SanityCheck, Storage, StorageError};
+use realize_storage::{Job, JobInfo, PathId, SanityCheck, Storage, StorageError};
 use realize_types::{Arena, Hash, Path, Peer};
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
@@ -375,17 +375,49 @@ impl transfer::Server for TransferServer {
     fn all_jobs(
         self: Rc<Self>,
         _: transfer::AllJobsParams,
-        _: transfer::AllJobsResults,
+        mut results: transfer::AllJobsResults,
     ) -> Promise<(), capnp::Error> {
-        Promise::err(capnp::Error::failed("todo".to_string()))
+        let storage = Arc::clone(&self.storage);
+        Promise::from_future(async move {
+            let mut all_jobs = Vec::new();
+            for arena in storage.arenas() {
+                match storage.all_jobs(arena).await {
+                    Ok(jobs) => all_jobs.extend(jobs),
+                    Err(StorageError::UnknownArena(_)) => continue,
+                    Err(err) => return Err(from_storage_err(err)),
+                }
+            }
+
+            let mut job_list = results.get().init_jobs(all_jobs.len() as u32);
+            for (i, job_info) in all_jobs.into_iter().enumerate() {
+                fill_job_info(&job_info, job_list.reborrow().get(i as u32));
+            }
+
+            Ok(())
+        })
     }
 
     fn get_job(
         self: Rc<Self>,
-        _: transfer::GetJobParams,
-        _: transfer::GetJobResults,
+        params: transfer::GetJobParams,
+        mut results: transfer::GetJobResults,
     ) -> Promise<(), capnp::Error> {
-        Promise::err(capnp::Error::failed("todo".to_string()))
+        let storage = Arc::clone(&self.storage);
+        Promise::from_future(async move {
+            let params = params.get()?;
+            let arena = parse_arena(params.get_arena()?)?;
+            let pathid = PathId(params.get_pathid());
+
+            if let Some(job_info) = storage
+                .job_for_pathid(arena, pathid)
+                .await
+                .map_err(from_storage_err)?
+            {
+                fill_job_info(&job_info, results.get().init_job());
+            }
+
+            Ok(())
+        })
     }
 
     fn subscribe(
@@ -395,6 +427,18 @@ impl transfer::Server for TransferServer {
     ) -> Promise<(), capnp::Error> {
         Promise::err(capnp::Error::failed("todo".to_string()))
     }
+}
+
+fn fill_job_info(source: &JobInfo, mut dest: control_capnp::job_info::Builder<'_>) {
+    dest.set_arena(source.arena.as_str());
+    dest.set_pathid(source.pathid.as_u64());
+    dest.set_id(source.jobid.as_u64());
+    fill_job(&source.job, dest.reborrow().init_job());
+}
+
+fn fill_job(job: &Job, mut builder: control_capnp::job::Builder<'_>) {
+    builder.set_path(job.path().as_str());
+    builder.set_hash(&job.hash().0);
 }
 
 /// Straightforward conversion from storage error to capnp error
@@ -437,11 +481,11 @@ mod tests {
     use assert_fs::TempDir;
     use assert_fs::prelude::PathChild;
     use realize_network::unixsocket;
-    use realize_storage::Mark;
-    use realize_types::Peer;
+    use realize_storage::{JobId, Mark, Notification};
+    use realize_types::{Peer, UnixTime};
     use std::collections::BTreeSet;
     use std::path::PathBuf;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
     use tokio::sync::mpsc;
     use tokio::task::LocalSet;
     use tokio_util::sync::CancellationToken;
@@ -1182,6 +1226,310 @@ mod tests {
 
                 let is_running_result = transfer.is_running_request().send().promise.await?;
                 assert!(!is_running_result.get()?.get_running());
+                Ok::<(), anyhow::Error>(())
+            })
+            .await?;
+
+        Ok(())
+    }
+
+    fn read_job_info(reader: control_capnp::job_info::Reader<'_>) -> anyhow::Result<JobInfo> {
+        let arena = parse_arena(reader.get_arena()?)?;
+        let pathid = PathId(reader.get_pathid());
+        let jobid = JobId(reader.get_id());
+        let job_reader = reader.get_job()?;
+        let path = parse_path(job_reader.get_path()?)?;
+        let hash = parse_hash(job_reader.get_hash()?)?;
+
+        Ok(JobInfo {
+            arena,
+            pathid,
+            jobid,
+            job: Job::Download(path, hash),
+        })
+    }
+
+    async fn read_all_jobs(transfer: &transfer::Client) -> anyhow::Result<Vec<JobInfo>> {
+        let res = transfer.all_jobs_request().send().promise.await?;
+        let jobs = res.get()?.get_jobs()?;
+        let mut out = Vec::with_capacity(jobs.len() as usize);
+        for i in 0..jobs.len() {
+            out.push(read_job_info(jobs.get(i))?);
+        }
+        Ok(out)
+    }
+
+    #[tokio::test]
+    async fn transfer_all_jobs_empty() -> anyhow::Result<()> {
+        let fixture = Fixture::setup().await?;
+        let peer = HouseholdFixture::a();
+        let local = LocalSet::new();
+        let sockpath = fixture.bind_server(&local, peer).await?;
+
+        local
+            .run_until(async move {
+                let control = client::connect(&sockpath).await?;
+                let transfer = client::get_transfer(&control).await?;
+
+                let jobs = read_all_jobs(&transfer).await?;
+                assert_eq!(jobs, vec![]);
+
+                Ok::<(), anyhow::Error>(())
+            })
+            .await?;
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn transfer_all_jobs_multiple_arenas() -> anyhow::Result<()> {
+        let fixture = Fixture::setup().await?;
+        let arena1 = HouseholdFixture::test_arena();
+        let arena2 = Arena::from("secondarena");
+        let peer = HouseholdFixture::a();
+        let local = LocalSet::new();
+        let storage = fixture.inner.storage(peer)?;
+        let sockpath = fixture.bind_server(&local, peer).await?;
+
+        let arena2_dir = TempDir::new()?;
+        storage.create_arena(arena2, arena2_dir.path()).await?;
+
+        local
+            .run_until(async move {
+                let control = client::connect(&sockpath).await?;
+                let transfer = client::get_transfer(&control).await?;
+
+                // Keep transfer disabled so jobs stay pending in storage.
+                transfer.shutdown_request().send().promise.await?;
+
+                storage.set_arena_mark(arena1, Mark::Keep).await?;
+                storage.set_arena_mark(arena2, Mark::Keep).await?;
+
+                let path1 = Path::parse("foo")?;
+                let hash1 = Hash([1; 32]);
+                storage
+                    .update(
+                        Peer::from("other"),
+                        Notification::Add {
+                            arena: arena1,
+                            index: 1,
+                            path: path1.clone(),
+                            mtime: UnixTime::from_secs(1234567890),
+                            size: 100,
+                            hash: hash1.clone(),
+                        },
+                    )
+                    .await?;
+
+                let path2 = Path::parse("dir/bar")?;
+                let hash2 = Hash([2; 32]);
+                storage
+                    .update(
+                        Peer::from("other"),
+                        Notification::Add {
+                            arena: arena2,
+                            index: 1,
+                            path: path2.clone(),
+                            mtime: UnixTime::from_secs(1234567891),
+                            size: 200,
+                            hash: hash2.clone(),
+                        },
+                    )
+                    .await?;
+
+                let jobs = read_all_jobs(&transfer).await?;
+                assert_eq!(jobs.len(), 2);
+
+                let expected1 = storage.all_jobs(arena1).await?;
+                let expected2 = storage.all_jobs(arena2).await?;
+                assert_eq!(expected1.len(), 1);
+                assert_eq!(expected2.len(), 1);
+                assert_eq!(expected1[0].arena, arena1);
+                assert_eq!(
+                    expected1[0].job,
+                    Job::Download(path1.clone(), hash1.clone())
+                );
+                assert_eq!(expected2[0].arena, arena2);
+                assert_eq!(
+                    expected2[0].job,
+                    Job::Download(path2.clone(), hash2.clone())
+                );
+
+                assert_unordered::assert_eq_unordered!(
+                    vec![expected1[0].clone(), expected2[0].clone()],
+                    jobs
+                );
+
+                // Removing the file in arena1 cancels its job.
+                storage
+                    .update(
+                        Peer::from("other"),
+                        Notification::Remove {
+                            arena: arena1,
+                            index: 2,
+                            path: path1,
+                            old_hash: hash1,
+                        },
+                    )
+                    .await?;
+
+                let jobs = read_all_jobs(&transfer).await?;
+                assert_eq!(jobs, vec![expected2[0].clone()]);
+
+                Ok::<(), anyhow::Error>(())
+            })
+            .await?;
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn transfer_all_jobs_completes_download() -> anyhow::Result<()> {
+        let mut fixture = Fixture::setup().await?;
+        fixture
+            .inner
+            .with_two_peers()
+            .await?
+            .interconnected()
+            .run(async |_, _| {
+                let a = HouseholdFixture::a();
+                let b = HouseholdFixture::b();
+                let arena = HouseholdFixture::test_arena();
+                let local = LocalSet::new();
+                let sockpath = fixture.bind_server(&local, a).await?;
+
+                local
+                    .run_until(async move {
+                        let control = client::connect(&sockpath).await?;
+                        let transfer = client::get_transfer(&control).await?;
+
+                        // Disable transfer on A so the download job remains queued.
+                        transfer.shutdown_request().send().promise.await?;
+                        fixture
+                            .inner
+                            .storage(a)?
+                            .set_arena_mark(arena, Mark::Keep)
+                            .await?;
+
+                        let (path, hash) = fixture
+                            .inner
+                            .write_file_and_wait(b, a, "foo", "hello world")
+                            .await?;
+
+                        let jobs = read_all_jobs(&transfer).await?;
+                        assert_eq!(jobs.len(), 1);
+                        let job = &jobs[0];
+                        assert_eq!(job.arena, arena);
+                        assert_eq!(job.job, Job::Download(path, hash));
+                        assert!(job.pathid.as_u64() > 0);
+                        assert!(job.jobid.as_u64() > 0);
+
+                        // get_job should return the same job.
+                        let mut get_req = transfer.get_job_request();
+                        get_req.get().set_arena(arena.as_str());
+                        get_req.get().set_pathid(job.pathid.as_u64());
+                        let get_res = get_req.send().promise.await?;
+                        assert!(get_res.get()?.has_job());
+                        assert_eq!(read_job_info(get_res.get()?.get_job()?)?, *job);
+
+                        // Start transfer so the download completes and the job disappears.
+                        transfer.start_request().send().promise.await?;
+
+                        let deadline = Instant::now() + Duration::from_secs(5);
+                        while !read_all_jobs(&transfer).await?.is_empty()
+                            && Instant::now() < deadline
+                        {
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        }
+                        assert_eq!(read_all_jobs(&transfer).await?, vec![]);
+
+                        // get_job should now report no job for that pathid.
+                        let mut get_req = transfer.get_job_request();
+                        get_req.get().set_arena(arena.as_str());
+                        get_req.get().set_pathid(job.pathid.as_u64());
+                        let get_res = get_req.send().promise.await?;
+                        assert!(!get_res.get()?.has_job());
+
+                        Ok::<(), anyhow::Error>(())
+                    })
+                    .await?;
+
+                Ok::<(), anyhow::Error>(())
+            })
+            .await?;
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn transfer_get_job() -> anyhow::Result<()> {
+        let fixture = Fixture::setup().await?;
+        let arena = HouseholdFixture::test_arena();
+        let peer = HouseholdFixture::a();
+        let local = LocalSet::new();
+        let storage = fixture.inner.storage(peer)?;
+        let sockpath = fixture.bind_server(&local, peer).await?;
+
+        local
+            .run_until(async move {
+                let control = client::connect(&sockpath).await?;
+                let transfer = client::get_transfer(&control).await?;
+
+                transfer.shutdown_request().send().promise.await?;
+                storage.set_arena_mark(arena, Mark::Keep).await?;
+
+                let path1 = Path::parse("foo")?;
+                let hash1 = Hash([1; 32]);
+                let path2 = Path::parse("bar")?;
+                let hash2 = Hash([2; 32]);
+                for (index, (path, hash)) in [
+                    (path1.clone(), hash1.clone()),
+                    (path2.clone(), hash2.clone()),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    storage
+                        .update(
+                            Peer::from("other"),
+                            Notification::Add {
+                                arena,
+                                index: (index + 1) as u64,
+                                path,
+                                mtime: UnixTime::from_secs(1234567890),
+                                size: 100,
+                                hash,
+                            },
+                        )
+                        .await?;
+                }
+
+                let jobs = storage.all_jobs(arena).await?;
+                assert_eq!(jobs.len(), 2);
+
+                for expected in &jobs {
+                    let mut req = transfer.get_job_request();
+                    req.get().set_arena(arena.as_str());
+                    req.get().set_pathid(expected.pathid.as_u64());
+                    let res = req.send().promise.await?;
+                    assert!(res.get()?.has_job());
+                    assert_eq!(read_job_info(res.get()?.get_job()?)?, *expected);
+                }
+
+                // Invalid pathid
+                let mut req = transfer.get_job_request();
+                req.get().set_arena(arena.as_str());
+                req.get().set_pathid(99999);
+                let res = req.send().promise.await?;
+                assert!(!res.get()?.has_job());
+
+                // Unknown arena
+                let mut req = transfer.get_job_request();
+                req.get().set_arena("nonexistent");
+                req.get().set_pathid(jobs[0].pathid.as_u64());
+                let res = req.send().promise.await;
+                assert!(res.is_err());
+
                 Ok::<(), anyhow::Error>(())
             })
             .await?;
