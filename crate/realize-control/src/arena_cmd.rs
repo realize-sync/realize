@@ -3,7 +3,7 @@ use anyhow::Result;
 use realize_core::rpc::{control::control_capnp, result_capnp};
 use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
 
-/// Execute the peer query command
+/// Execute the peer list command
 pub(crate) async fn execute_arena_create(
     control: &control_capnp::control::Client,
     output: &Output,
@@ -31,7 +31,7 @@ pub(crate) async fn execute_arena_create(
     }
 }
 
-/// Execute the peer query command
+/// Execute the peer list command
 pub(crate) async fn execute_arena_remove(
     control: &control_capnp::control::Client,
     output: &Output,

@@ -2,8 +2,8 @@ use crate::output::Output;
 use anyhow::Result;
 use realize_core::rpc::control::control_capnp;
 
-/// Execute the peer query command
-pub(crate) async fn execute_peer_query(
+/// Execute the peer list command
+pub(crate) async fn execute_peer_list(
     control: &control_capnp::control::Client,
     output: &Output,
 ) -> Result<i32> {

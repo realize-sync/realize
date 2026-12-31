@@ -183,11 +183,8 @@ async fn peer_query() -> anyhow::Result<()> {
 
     local
         .run_until(async move {
-            // Test the peer query command
-            let output = fixture
-                .control_command(&["peer", "query"])?
-                .output()
-                .await?;
+            // Test the peer list command
+            let output = fixture.control_command(&["peer", "list"])?.output().await?;
 
             assert!(
                 output.status.success(),

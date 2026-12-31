@@ -74,7 +74,7 @@ enum TransferCommands {
 #[derive(Subcommand, Debug)]
 enum PeerCommands {
     /// List all peers and their connection status
-    Query,
+    List,
     /// Connect to a peer
     Connect {
         /// The peer to connect to
@@ -230,7 +230,7 @@ async fn execute(cli: Cli, output: &Output) -> anyhow::Result<i32> {
                 },
 
                 Commands::Peer { command } => match command {
-                    PeerCommands::Query => peer_cmd::execute_peer_query(&control, output).await,
+                    PeerCommands::List => peer_cmd::execute_peer_list(&control, output).await,
                     PeerCommands::Connect { peer } => {
                         peer_cmd::execute_peer_connect(&control, &peer, output).await
                     }
