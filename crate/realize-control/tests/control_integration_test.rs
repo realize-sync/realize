@@ -4,8 +4,8 @@ use assert_fs::prelude::*;
 use realize_core::config::Config;
 use realize_core::setup::SetupHelper;
 
-use realize_storage::{Mark, Notification};
 use realize_storage::config::CacheConfig;
+use realize_storage::{Mark, Notification};
 use realize_types::{Arena, Hash, Path, Peer, UnixTime};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -618,9 +618,7 @@ async fn transfer_reset_and_cancel() -> anyhow::Result<()> {
             assert!(output.status.success(), "transfer list failed: {output:?}");
             let list_out = String::from_utf8(output.stdout)?;
             assert!(
-                list_out.contains("Failed")
-                    && list_out.contains("[myarena]/dir/file1.txt")
-                    && list_out.contains("abandoned"),
+                list_out.contains("Cancelled ") && list_out.contains("[myarena]/dir/file1.txt"),
                 "unexpected transfer list output after cancel: {list_out:?}"
             );
 

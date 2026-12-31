@@ -67,23 +67,24 @@ pub(crate) async fn execute_transfer_list(
                 if job.get_failure_count() == 0 {
                     output.for_stdout("Pending").progress()
                 } else if job.get_backoff() == 0 {
-                    output.for_stdout("Failed").error()
+                    output.for_stdout("Cancelled").error()
                 } else {
-                    output.for_stdout("Retry").warn()
+                    output.for_stdout("Failed").warn()
                 }
             }
             TransferState::Running => output.for_stdout("Download").progress(),
         };
         let backoff = UnixTime::from_secs(job.get_backoff());
         let now = UnixTime::now();
-        let retry = if job.get_failure_count() == 0 || job.get_state()? == TransferState::Running {
+        let retry = if job.get_backoff() == 0
+            || job.get_failure_count() == 0
+            || job.get_state()? == TransferState::Running
+        {
             "".to_string()
         } else if backoff > now {
             format!(" retry in {}", HumanDuration(backoff.duration_since(now)))
-        } else if backoff != UnixTime::ZERO {
-            " will retry".to_string()
         } else {
-            " abandoned".to_string()
+            " will retry".to_string()
         };
         let progress = if job.get_total_bytes() > 0 {
             let total = HumanBytes(job.get_total_bytes());
