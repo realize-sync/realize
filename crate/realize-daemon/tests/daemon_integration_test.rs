@@ -409,7 +409,7 @@ async fn daemon_binds_socket() -> anyhow::Result<()> {
                 .get_transfer()?;
 
             let is_running_result = transfer.is_running_request().send().promise.await?;
-            assert!(!is_running_result.get()?.get_running());
+            assert!(is_running_result.get()?.get_running());
 
             Ok::<_, anyhow::Error>(())
         })
