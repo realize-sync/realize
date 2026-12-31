@@ -2,7 +2,7 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 use console::Term;
 use output::OutputMode;
-use realize_core::utils::logging;
+use realize_core::{rpc::control::client, utils::logging};
 use std::path::PathBuf;
 use tokio::task::LocalSet;
 
@@ -10,15 +10,11 @@ use crate::output::Output;
 
 mod arena_cmd;
 mod attr_cmd;
-mod client;
-mod display;
 mod output;
 mod peer_cmd;
 #[cfg(test)]
 mod testing;
-mod tracker;
 mod transfer_cmd;
-mod types;
 
 /// Command-line tool for controlling a running instance of realize-daemon
 #[derive(Parser, Debug)]
@@ -73,9 +69,6 @@ enum TransferCommands {
     /// In quiet mode, print nothing and exit with status 10 if
     /// transfer is not running.
     IsRunning,
-    /// Connect and print statusnotifications, start transfer if
-    /// necessary.
-    Connect,
 }
 
 #[derive(Subcommand, Debug)]
@@ -233,9 +226,6 @@ async fn execute(cli: Cli, output: &Output) -> anyhow::Result<i32> {
                     }
                     TransferCommands::IsRunning => {
                         transfer_cmd::execute_transfer_is_running(&control, output).await
-                    }
-                    TransferCommands::Connect => {
-                        transfer_cmd::execute_transfer_connect(&control, output).await
                     }
                 },
 
