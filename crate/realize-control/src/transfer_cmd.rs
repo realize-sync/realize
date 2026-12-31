@@ -115,10 +115,10 @@ pub(crate) async fn execute_transfer_reset(
     request.get().set_path(path.as_str());
     let res = request.send().promise.await?;
     if res.get()?.get_found() {
-        output.print_success("OK", format!("Transfer job reset: [{arena}]/{path}"));
+        output.print_success("OK", format!("Transfer job reset"));
         Ok(0)
     } else {
-        output.print_error(format!("No transfer job for [{arena}]/{path}"));
+        output.print_error(format!("No transfer job"));
         Ok(1)
     }
 }
@@ -136,10 +136,10 @@ pub(crate) async fn execute_transfer_cancel(
     request.get().set_path(path.as_str());
     let res = request.send().promise.await?;
     if res.get()?.get_found() {
-        output.print_success("OK", format!("Transfer job cancelled: [{arena}]/{path}"));
+        output.print_success("OK", format!("Transfer job cancelled"));
         Ok(0)
     } else {
-        output.print_error(format!("No transfer job for [{arena}]/{path}"));
+        output.print_error(format!("No transfer job"));
         Ok(1)
     }
 }
@@ -315,7 +315,7 @@ mod tests {
                     )]
                 );
                 fixture.expected.write_line(&format!(
-                    "{} Transfer job reset: [myarena]/dir/foo",
+                    "{} Transfer job reset",
                     forced_style("OK").green().bold()
                 ))?;
                 assert_eq!(fixture.expected(), fixture.actual());
@@ -345,7 +345,7 @@ mod tests {
                     )]
                 );
                 fixture.expected.write_line(&format!(
-                    "{} No transfer job for [myarena]/dir/foo",
+                    "{} No transfer job",
                     forced_style("ERROR").red().bold()
                 ))?;
                 assert_eq!(fixture.expected(), fixture.actual());
@@ -394,7 +394,7 @@ mod tests {
                     )]
                 );
                 fixture.expected.write_line(&format!(
-                    "{} Transfer job cancelled: [myarena]/dir/foo",
+                    "{} Transfer job cancelled",
                     forced_style("OK").green().bold()
                 ))?;
                 assert_eq!(fixture.expected(), fixture.actual());
@@ -424,7 +424,7 @@ mod tests {
                     )]
                 );
                 fixture.expected.write_line(&format!(
-                    "{} No transfer job for [myarena]/dir/foo",
+                    "{} No transfer job",
                     forced_style("ERROR").red().bold()
                 ))?;
                 assert_eq!(fixture.expected(), fixture.actual());
