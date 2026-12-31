@@ -12,21 +12,18 @@ use realize_types::Arena;
 /// made the job unnecessary, the previously pending job is reported
 /// as `Idle`.
 ///
-/// Start state is `Idle`. End states are `Stop` and `Idle`.
+/// `Idle` is the default state; or both the start and end state.
 ///
 /// Valid state transitions:
 /// - `Idle` -> `Pending`
 /// - `Pending` -> `Idle`
 /// - `Pending` -> `Start`
-/// - `Start` -> `Stop`
-/// - `Start` -> `Stop`
-/// - `Stop` -> `Pending`
+/// - `Start` -> `Idle`
 #[derive(Debug, Clone, PartialEq, Eq, Copy)]
 pub enum TransferState {
     Idle,
     Pending,
     Running,
-    Stopped,
 }
 
 /// Notifications broadcast by [Transfer].
@@ -48,13 +45,13 @@ pub enum TransferNotification {
     /// Start processing a pending job, entering the [TransferState::Running] state.
     Start { arena: Arena, job_id: JobId },
 
-    /// Stop processing the job, entering the [TransferState::Stop].
+    /// Stop processing the job, entering the [TransferState::Idle].
     ///
     /// [JobStatus] specifies the new status of the job.
     Stop {
         arena: Arena,
         job_id: JobId,
-        progress: JobStatus,
+        status: JobStatus,
     },
 
     /// Report a specific action taken by the job while in

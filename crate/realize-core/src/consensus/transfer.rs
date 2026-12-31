@@ -232,7 +232,7 @@ impl<C: GetPeerStatus> InnerTransfer<C> {
                     let _ = tx.send(TransferNotification::Stop {
                         arena,
                         job_id,
-                        progress: progress.unwrap_or(JobStatus::Cancelled),
+                        status: progress.unwrap_or(JobStatus::Cancelled),
                     });
                 }
             });
@@ -359,7 +359,6 @@ mod tests {
     use super::*;
     use crate::consensus::progress::ByteCountProgress;
     use crate::consensus::types::JobAction;
-    use crate::consensus::types::TransferState;
     use realize_types::Peer;
     use std::collections::HashMap;
     use std::future;
@@ -382,27 +381,38 @@ mod tests {
         notifications: &[TransferNotification],
         expected_jobs: &[(Arena, JobId)],
     ) -> anyhow::Result<()> {
-        let mut states: HashMap<(Arena, JobId), TransferState> = HashMap::new();
+        /// This almost, but not quite TransferState as it
+        /// distinguishes Stopped from Idle.
+        #[derive(Eq, PartialEq, Clone, Copy, Debug)]
+        pub enum NotificationState {
+            Idle,
+            Pending,
+            Running,
+            Stopped,
+        }
+
+        let mut states: HashMap<(Arena, JobId), NotificationState> = HashMap::new();
         for notif in notifications {
             let key = notif.global_job_id();
             let prev = states.get(&key).copied();
             let next = match (prev, notif) {
-                (None, TransferNotification::Pending { .. }) => TransferState::Pending,
-                (Some(TransferState::Stopped), TransferNotification::Pending { .. }) => {
-                    TransferState::Pending
+                (None, TransferNotification::Pending { .. }) => NotificationState::Pending,
+                (Some(NotificationState::Stopped), TransferNotification::Pending { .. }) => {
+                    NotificationState::Pending
                 }
-                (Some(TransferState::Pending), TransferNotification::Start { .. }) => {
-                    TransferState::Running
+                (Some(NotificationState::Pending), TransferNotification::Start { .. }) => {
+                    NotificationState::Running
                 }
-                (Some(TransferState::Pending), TransferNotification::Idle { .. }) => {
-                    TransferState::Idle
+                (Some(NotificationState::Pending), TransferNotification::Idle { .. }) => {
+                    NotificationState::Idle
                 }
-                (Some(TransferState::Running), TransferNotification::UpdateAction { .. })
-                | (Some(TransferState::Running), TransferNotification::UpdateByteCount { .. }) => {
-                    TransferState::Running
-                }
-                (Some(TransferState::Running), TransferNotification::Stop { .. }) => {
-                    TransferState::Stopped
+                (Some(NotificationState::Running), TransferNotification::UpdateAction { .. })
+                | (
+                    Some(NotificationState::Running),
+                    TransferNotification::UpdateByteCount { .. },
+                ) => NotificationState::Running,
+                (Some(NotificationState::Running), TransferNotification::Stop { .. }) => {
+                    NotificationState::Stopped
                 }
                 _ => {
                     anyhow::bail!("invalid transition for {key:?}: state {prev:?} -> {notif:?}");
@@ -416,7 +426,7 @@ mod tests {
             anyhow::ensure!(
                 matches!(
                     final_state,
-                    Some(TransferState::Stopped | TransferState::Idle)
+                    Some(NotificationState::Stopped | NotificationState::Idle)
                 ),
                 "expected job {key:?} to end in Stopped or Idle, got {final_state:?}"
             );
@@ -424,7 +434,7 @@ mod tests {
 
         for (key, state) in states {
             anyhow::ensure!(
-                matches!(state, TransferState::Stopped | TransferState::Idle),
+                matches!(state, NotificationState::Stopped | NotificationState::Idle),
                 "job {key:?} ended in non-terminal state {state:?}"
             );
         }
@@ -551,7 +561,7 @@ mod tests {
             TransferNotification::Stop {
                 arena,
                 job_id,
-                progress: JobStatus::Done,
+                status: JobStatus::Done,
             },
             fixture.next_notif().await?
         );
@@ -586,7 +596,7 @@ mod tests {
             TransferNotification::Stop {
                 arena,
                 job_id,
-                progress: JobStatus::Abandoned("outdated"),
+                status: JobStatus::Abandoned("outdated"),
             },
             fixture.next_notif().await?
         );
@@ -621,7 +631,7 @@ mod tests {
             TransferNotification::Stop {
                 arena,
                 job_id,
-                progress: JobStatus::Abandoned("invalid_blob_state"),
+                status: JobStatus::Abandoned("invalid_blob_state"),
             },
             fixture.next_notif().await?
         );
@@ -669,7 +679,7 @@ mod tests {
                 TransferNotification::Stop {
                     arena,
                     job_id,
-                    progress: JobStatus::Failed,
+                    status: JobStatus::Failed,
                 },
                 fixture.next_notif().await?
             );
@@ -753,7 +763,7 @@ mod tests {
             TransferNotification::Stop {
                 arena,
                 job_id,
-                progress: JobStatus::Done,
+                status: JobStatus::Done,
             },
             fixture.next_notif().await?
         );
@@ -828,7 +838,7 @@ mod tests {
             TransferNotification::Stop {
                 arena,
                 job_id,
-                progress: JobStatus::NoPeers,
+                status: JobStatus::NoPeers,
             },
             fixture.next_notif().await?
         );
@@ -852,7 +862,7 @@ mod tests {
             TransferNotification::Stop {
                 arena,
                 job_id,
-                progress: JobStatus::Done,
+                status: JobStatus::Done,
             },
             fixture.next_notif().await?
         );
@@ -903,7 +913,7 @@ mod tests {
             TransferNotification::Stop {
                 arena,
                 job_id,
-                progress: JobStatus::NoPeers,
+                status: JobStatus::NoPeers,
             },
             fixture.next_notif().await?
         );
@@ -927,7 +937,7 @@ mod tests {
             TransferNotification::Stop {
                 arena,
                 job_id,
-                progress: JobStatus::Done,
+                status: JobStatus::Done,
             },
             fixture.next_notif().await?
         );
@@ -991,7 +1001,7 @@ mod tests {
             TransferNotification::Stop {
                 arena,
                 job_id,
-                progress: JobStatus::NoPeers,
+                status: JobStatus::NoPeers,
             },
             fixture.next_notif().await?
         );
@@ -1007,7 +1017,7 @@ mod tests {
             TransferNotification::Stop {
                 arena,
                 job_id,
-                progress: JobStatus::Done,
+                status: JobStatus::Done,
             },
             fixture.next_notif().await?
         );
@@ -1063,7 +1073,7 @@ mod tests {
                 TransferNotification::Stop {
                     arena,
                     job_id,
-                    progress: JobStatus::NoPeers,
+                    status: JobStatus::NoPeers,
                 },
                 fixture.next_notif().await?
             );
@@ -1082,7 +1092,7 @@ mod tests {
             TransferNotification::Stop {
                 arena,
                 job_id,
-                progress: JobStatus::Done,
+                status: JobStatus::Done,
             },
             fixture.next_notif().await?
         );
@@ -1150,7 +1160,7 @@ mod tests {
             TransferNotification::Stop {
                 arena,
                 job_id,
-                progress: JobStatus::NoPeers,
+                status: JobStatus::NoPeers,
             },
             fixture.next_notif().await?
         );
@@ -1166,7 +1176,7 @@ mod tests {
             TransferNotification::Stop {
                 arena,
                 job_id,
-                progress: JobStatus::Done,
+                status: JobStatus::Done,
             },
             fixture.next_notif().await?
         );
@@ -1211,7 +1221,7 @@ mod tests {
             match fixture.next_notif().await? {
                 TransferNotification::Stop {
                     job_id,
-                    progress: JobStatus::NoPeers,
+                    status: JobStatus::NoPeers,
                     ..
                 } => {
                     stopped[(job_id.0 - 1) as usize] = true;
@@ -1282,7 +1292,7 @@ mod tests {
             TransferNotification::Stop {
                 arena,
                 job_id,
-                progress: JobStatus::Done,
+                status: JobStatus::Done,
             },
             fixture.next_notif().await?
         );
@@ -1342,7 +1352,7 @@ mod tests {
             TransferNotification::Stop {
                 arena,
                 job_id,
-                progress: JobStatus::Cancelled,
+                status: JobStatus::Cancelled,
             },
             fixture.next_notif().await?
         );
@@ -1363,7 +1373,7 @@ mod tests {
             TransferNotification::Stop {
                 arena,
                 job_id,
-                progress: JobStatus::Done,
+                status: JobStatus::Done,
             },
             fixture.next_notif().await?
         );
@@ -1427,7 +1437,7 @@ mod tests {
                 TransferNotification::Stop {
                     arena,
                     job_id,
-                    progress: JobStatus::Cancelled,
+                    status: JobStatus::Cancelled,
                 },
                 fixture.next_notif().await?
             );
@@ -1446,7 +1456,7 @@ mod tests {
             TransferNotification::Stop {
                 arena,
                 job_id,
-                progress: JobStatus::Done,
+                status: JobStatus::Done,
             },
             fixture.next_notif().await?
         );
@@ -1502,7 +1512,7 @@ mod tests {
             TransferNotification::Stop {
                 arena,
                 job_id,
-                progress: JobStatus::Done,
+                status: JobStatus::Done,
             },
             fixture.next_notif().await?
         );
@@ -1550,7 +1560,7 @@ mod tests {
             TransferNotification::Stop {
                 arena,
                 job_id: JobId(24),
-                progress: JobStatus::Done,
+                status: JobStatus::Done,
             },
             fixture.next_notif().await?
         );
@@ -1633,7 +1643,7 @@ mod tests {
                 TransferNotification::Stop {
                     arena,
                     job_id: job1_id,
-                    progress: JobStatus::Cancelled,
+                    status: JobStatus::Cancelled,
                 },
                 fixture.next_notif().await?
             );
@@ -1660,7 +1670,7 @@ mod tests {
                 TransferNotification::Stop {
                     arena,
                     job_id: job2_id,
-                    progress: JobStatus::Done,
+                    status: JobStatus::Done,
                 },
                 fixture.next_notif().await?
             );
@@ -1708,7 +1718,7 @@ mod tests {
             TransferNotification::Stop {
                 arena,
                 job_id,
-                progress: JobStatus::NoPeers,
+                status: JobStatus::NoPeers,
             },
             fixture.next_notif().await?
         );
@@ -1736,7 +1746,7 @@ mod tests {
             TransferNotification::Stop {
                 arena,
                 job_id,
-                progress: JobStatus::Done,
+                status: JobStatus::Done,
             },
             fixture.next_notif().await?
         );
@@ -1793,7 +1803,7 @@ mod tests {
             TransferNotification::Stop {
                 arena,
                 job_id,
-                progress: JobStatus::Done,
+                status: JobStatus::Done,
             },
             fixture.next_notif().await?
         );
@@ -1929,7 +1939,7 @@ mod tests {
             TransferNotification::Stop {
                 arena,
                 job_id: JobId(1),
-                progress: JobStatus::NoPeers,
+                status: JobStatus::NoPeers,
             },
             fixture.next_notif().await?
         );
@@ -1972,7 +1982,7 @@ mod tests {
             TransferNotification::Stop {
                 arena,
                 job_id: JobId(2),
-                progress: JobStatus::Done,
+                status: JobStatus::Done,
             },
             fixture.next_notif().await?
         );
@@ -1994,7 +2004,7 @@ mod tests {
             TransferNotification::Stop {
                 arena,
                 job_id: JobId(1),
-                progress: JobStatus::Done,
+                status: JobStatus::Done,
             },
             fixture.next_notif().await?
         );
@@ -2048,7 +2058,7 @@ mod tests {
             TransferNotification::Stop {
                 arena,
                 job_id: JobId(1),
-                progress: JobStatus::Cancelled,
+                status: JobStatus::Cancelled,
             },
             fixture.next_notif().await?
         );
@@ -2083,7 +2093,7 @@ mod tests {
             TransferNotification::Stop {
                 arena,
                 job_id: JobId(2),
-                progress: JobStatus::Done,
+                status: JobStatus::Done,
             },
             fixture.next_notif().await?
         );
@@ -2209,7 +2219,7 @@ mod tests {
             TransferNotification::Stop {
                 arena,
                 job_id: JobId(1),
-                progress: JobStatus::Done,
+                status: JobStatus::Done,
             },
             fixture.next_notif().await?
         );
@@ -2253,7 +2263,7 @@ mod tests {
             TransferNotification::Stop {
                 arena,
                 job_id: JobId(1),
-                progress: JobStatus::NoPeers,
+                status: JobStatus::NoPeers,
             },
             fixture.next_notif().await?
         );
@@ -2454,7 +2464,7 @@ mod tests {
             TransferNotification::Stop {
                 arena,
                 job_id,
-                progress: JobStatus::Done,
+                status: JobStatus::Done,
             },
             fixture.next_notif().await?
         );
@@ -2549,7 +2559,7 @@ mod tests {
             TransferNotification::Stop {
                 arena,
                 job_id,
-                progress: JobStatus::Cancelled,
+                status: JobStatus::Cancelled,
             },
             fixture.next_notif().await?
         );
@@ -2614,7 +2624,7 @@ mod tests {
             TransferNotification::Stop {
                 arena,
                 job_id,
-                progress: JobStatus::Cancelled,
+                status: JobStatus::Cancelled,
             },
             fixture.next_notif().await?
         );
@@ -2736,7 +2746,7 @@ mod tests {
             TransferNotification::Stop {
                 arena,
                 job_id,
-                progress: JobStatus::Cancelled,
+                status: JobStatus::Cancelled,
             },
             fixture.next_notif().await?
         );
@@ -2752,7 +2762,7 @@ mod tests {
             TransferNotification::Stop {
                 arena,
                 job_id,
-                progress: JobStatus::Done,
+                status: JobStatus::Done,
             },
             fixture.next_notif().await?
         );
@@ -2797,7 +2807,7 @@ mod tests {
             TransferNotification::Stop {
                 arena,
                 job_id,
-                progress: JobStatus::NoPeers,
+                status: JobStatus::NoPeers,
             },
             fixture.next_notif().await?
         );
@@ -2899,7 +2909,7 @@ mod tests {
             TransferNotification::Stop {
                 arena,
                 job_id,
-                progress: JobStatus::Cancelled,
+                status: JobStatus::Cancelled,
             },
             fixture.next_notif().await?
         );
@@ -2951,7 +2961,7 @@ mod tests {
             TransferNotification::Stop {
                 arena,
                 job_id,
-                progress: JobStatus::NoPeers,
+                status: JobStatus::NoPeers,
             },
             fixture.next_notif().await?
         );
@@ -3013,7 +3023,7 @@ mod tests {
             TransferNotification::Stop {
                 arena,
                 job_id,
-                progress: JobStatus::Cancelled,
+                status: JobStatus::Cancelled,
             },
             fixture.next_notif().await?
         );

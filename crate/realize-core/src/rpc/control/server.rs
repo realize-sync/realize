@@ -80,7 +80,7 @@ impl TransferStates {
         let key = notif.global_job_id();
         let mut states = self.states.borrow_mut();
         match notif {
-            TransferNotification::Idle { .. } => {
+            TransferNotification::Idle { .. } | TransferNotification::Stop { .. } => {
                 states.remove(&key);
             }
             TransferNotification::Pending { .. } => {
@@ -90,9 +90,6 @@ impl TransferStates {
             | TransferNotification::UpdateAction { .. }
             | TransferNotification::UpdateByteCount { .. } => {
                 states.insert(key, TransferState::Running);
-            }
-            TransferNotification::Stop { .. } => {
-                states.insert(key, TransferState::Stopped);
             }
         }
     }
@@ -146,11 +143,13 @@ impl control::Server for ControlServer {
         let transfer = Arc::clone(&self.transfer);
         let storage = Arc::clone(&self.storage);
         let states = Rc::clone(&self.transfer_states);
-        results.get().set_transfer(capnp_rpc::new_client(TransferServer {
-            transfer,
-            storage,
-            states,
-        }));
+        results
+            .get()
+            .set_transfer(capnp_rpc::new_client(TransferServer {
+                transfer,
+                storage,
+                states,
+            }));
 
         Promise::ok(())
     }
@@ -547,7 +546,6 @@ fn to_capnp_transfer_state(state: TransferState) -> control_capnp::TransferState
         TransferState::Idle => control_capnp::TransferState::Idle,
         TransferState::Pending => control_capnp::TransferState::Pending,
         TransferState::Running => control_capnp::TransferState::Running,
-        TransferState::Stopped => control_capnp::TransferState::Stopped,
     }
 }
 
@@ -1655,7 +1653,6 @@ mod tests {
             control_capnp::TransferState::Idle => TransferState::Idle,
             control_capnp::TransferState::Pending => TransferState::Pending,
             control_capnp::TransferState::Running => TransferState::Running,
-            control_capnp::TransferState::Stopped => TransferState::Stopped,
         }
     }
 
@@ -1750,10 +1747,10 @@ mod tests {
                 tx.send(TransferNotification::Stop {
                     arena: arena1,
                     job_id: job1,
-                    progress: JobStatus::Failed,
+                    status: JobStatus::Failed,
                 })?;
                 tokio::task::yield_now().await;
-                assert_eq!(states.get(arena1, job1), TransferState::Stopped);
+                assert_eq!(states.get(arena1, job1), TransferState::Idle);
                 assert_eq!(states.get(arena2, job2), TransferState::Pending);
 
                 // Retry: Stopped -> Pending
@@ -1951,7 +1948,7 @@ mod tests {
                 tx.send(TransferNotification::Stop {
                     arena: job1.arena,
                     job_id: job1.jobid,
-                    progress: JobStatus::Failed,
+                    status: JobStatus::Failed,
                 })?;
                 tx.send(TransferNotification::Idle {
                     arena: job2.arena,
@@ -1962,20 +1959,20 @@ mod tests {
                 let jobs = read_all_jobs_with_state(&transfer_client).await?;
                 assert_unordered::assert_eq_unordered!(
                     vec![
-                        (job1.clone(), TransferState::Stopped),
+                        (job1.clone(), TransferState::Idle),
                         (job2.clone(), TransferState::Idle),
                     ],
                     jobs
                 );
                 assert_eq!(
                     read_get_job_with_state(&transfer_client, arena1, job1.pathid).await?,
-                    Some((job1.clone(), TransferState::Stopped))
+                    Some((job1.clone(), TransferState::Idle))
                 );
                 assert_eq!(
                     read_get_job_with_state(&transfer_client, arena2, job2.pathid).await?,
                     Some((job2.clone(), TransferState::Idle))
                 );
-                assert_eq!(states.states.borrow().len(), 1);
+                assert!(states.states.borrow().is_empty());
 
                 Ok::<(), anyhow::Error>(())
             })

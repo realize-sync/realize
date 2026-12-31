@@ -109,7 +109,6 @@ enum TransferState {
   idle @0;
   pending @1;
   running @2;
-  stopped @3;
 }
 
 struct ByteProgress {
