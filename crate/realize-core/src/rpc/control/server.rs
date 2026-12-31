@@ -1,7 +1,5 @@
-#![allow(dead_code)] // work in progress
 #![allow(refining_impl_trait)] // for capnp-rpc
 
-use super::control_capnp;
 use super::control_capnp::control::{
     self, CreateArenaParams, CreateArenaResults, DisconnectParams, DisconnectResults,
     GetAttrParams, GetAttrResults, KeepConnectedParams, KeepConnectedResults, ListAttrParams,
@@ -12,10 +10,11 @@ use super::control_capnp::transfer;
 use crate::consensus::transfer::Transfer;
 use crate::consensus::types::{TransferNotification, TransferState};
 use crate::rpc::Household;
+use crate::rpc::control::convert;
 use crate::rpc::household::ConnectionStatus;
 use capnp::capability::Promise;
-use realize_storage::{Job, JobId, JobInfo, PathId, SanityCheck, Storage, StorageError};
-use realize_types::{Arena, Hash, Path, Peer};
+use realize_storage::{JobId, JobInfo, PathId, Storage, StorageError};
+use realize_types::Arena;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::OsStr;
@@ -186,7 +185,7 @@ impl control::Server for ControlServer {
         let household = Arc::clone(&self.household);
         Promise::from_future(async move {
             let peer_str = params.get()?.get_peer()?;
-            let peer = parse_peer(peer_str)?;
+            let peer = convert::parse_peer(peer_str)?;
 
             household
                 .keep_peer_connected(peer)
@@ -204,7 +203,7 @@ impl control::Server for ControlServer {
         let household = Arc::clone(&self.household);
         Promise::from_future(async move {
             let peer_str = params.get()?.get_peer()?;
-            let peer = parse_peer(peer_str)?;
+            let peer = convert::parse_peer(peer_str)?;
 
             household
                 .disconnect_peer(peer)
@@ -222,7 +221,7 @@ impl control::Server for ControlServer {
         let storage = Arc::clone(&self.storage);
         Promise::from_future(async move {
             let req = params.get()?.get_req()?;
-            let arena = parse_arena(req.get_arena()?)?;
+            let arena = convert::parse_arena(req.get_arena()?)?;
             let dir = std::path::Path::new(&OsStr::from_bytes(req.get_dir()?)).to_path_buf();
 
             let result =
@@ -235,13 +234,13 @@ impl control::Server for ControlServer {
                     results.get().init_res().init_ok();
                 }
                 Err(StorageError::SanityCheckFailed(_, path, check)) => {
-                    fill_issue(
+                    convert::fill_issue(
                         &path,
                         check,
                         results.get().init_res().init_err().init_issue(),
                     );
                 }
-                Err(err) => return Err(from_storage_err(err)),
+                Err(err) => return Err(convert::storage_err(err)),
             }
             Ok(())
         })
@@ -255,7 +254,7 @@ impl control::Server for ControlServer {
         let storage = Arc::clone(&self.storage);
         Promise::from_future(async move {
             let req = params.get()?.get_req()?;
-            let arena = parse_arena(req.get_arena()?)?;
+            let arena = convert::parse_arena(req.get_arena()?)?;
 
             let paths = tokio::task::spawn_local(async move { storage.remove_arena(arena).await })
                 .await
@@ -280,8 +279,8 @@ impl control::Server for ControlServer {
         let storage = Arc::clone(&self.storage);
         Promise::from_future(async move {
             let req = params.get()?.get_req()?;
-            let arena = parse_arena(req.get_arena()?)?;
-            let path = parse_path(req.get_path()?)?;
+            let arena = convert::parse_arena(req.get_arena()?)?;
+            let path = convert::parse_path(req.get_path()?)?;
             let res = results.get().init_res();
             match storage.cache().list_xattrs((arena, path)).await {
                 Ok(attrs) => {
@@ -295,7 +294,7 @@ impl control::Server for ControlServer {
                         }
                     }
                 }
-                Err(e) => fill_attr_error(e, res.init_err())?,
+                Err(e) => convert::fill_attr_error(e, res.init_err())?,
             }
             Ok(())
         })
@@ -309,14 +308,14 @@ impl control::Server for ControlServer {
         let storage = Arc::clone(&self.storage);
         Promise::from_future(async move {
             let req = params.get()?.get_req()?;
-            let arena = parse_arena(req.get_arena()?)?;
-            let path = parse_path(req.get_path()?)?;
+            let arena = convert::parse_arena(req.get_arena()?)?;
+            let path = convert::parse_path(req.get_path()?)?;
             let attr = format!("realize.{}", req.get_attr()?.to_str()?);
 
             let res = results.get().init_res();
             match storage.cache().get_xattr((arena, path), &attr).await {
                 Ok(v) => res.init_ok().set_value(&v),
-                Err(e) => fill_attr_error(e, res.init_err())?,
+                Err(e) => convert::fill_attr_error(e, res.init_err())?,
             }
             Ok(())
         })
@@ -330,8 +329,8 @@ impl control::Server for ControlServer {
         let storage = Arc::clone(&self.storage);
         Promise::from_future(async move {
             let req = params.get()?.get_req()?;
-            let arena = parse_arena(req.get_arena()?)?;
-            let path = parse_path(req.get_path()?)?;
+            let arena = convert::parse_arena(req.get_arena()?)?;
+            let path = convert::parse_path(req.get_path()?)?;
             let attr = format!("realize.{}", req.get_attr()?.to_str()?);
             let value = req.get_value()?;
 
@@ -344,7 +343,7 @@ impl control::Server for ControlServer {
                 Ok(()) => {
                     res.init_ok();
                 }
-                Err(e) => fill_attr_error(e, res.init_err())?,
+                Err(e) => convert::fill_attr_error(e, res.init_err())?,
             }
 
             Ok(())
@@ -360,13 +359,13 @@ impl control::Server for ControlServer {
         Promise::from_future(async move {
             let params = params.get()?;
             let arena = if params.has_arena() {
-                Some(parse_arena(params.get_arena()?)?)
+                Some(convert::parse_arena(params.get_arena()?)?)
             } else {
                 None
             };
             match storage.cache().empty_trash(arena).await {
                 Ok(()) => Ok(()),
-                Err(e) => Err(from_storage_err(e)),
+                Err(e) => Err(convert::storage_err(e)),
             }
         })
     }
@@ -380,55 +379,16 @@ impl control::Server for ControlServer {
         Promise::from_future(async move {
             let params = params.get()?;
             let arena = if params.has_arena() {
-                Some(parse_arena(params.get_arena()?)?)
+                Some(convert::parse_arena(params.get_arena()?)?)
             } else {
                 None
             };
             match storage.cache().empty_cache(arena).await {
                 Ok(()) => Ok(()),
-                Err(e) => Err(from_storage_err(e)),
+                Err(e) => Err(convert::storage_err(e)),
             }
         })
     }
-}
-
-fn fill_attr_error(
-    err: StorageError,
-    mut res: control_capnp::attr_error::Builder<'_>,
-) -> Result<(), capnp::Error> {
-    match err {
-        StorageError::NoSuchAttribute => {
-            res.set_no_such_attribute(());
-        }
-        StorageError::InvalidAttributeValue => {
-            res.set_invalid_attribute_value(());
-        }
-        StorageError::UnknownArena(_) => {
-            res.set_unknown_arena(());
-        }
-        StorageError::NotFound => {
-            res.set_path_not_found(());
-        }
-        _ => {
-            return Err(from_storage_err(err));
-        }
-    }
-
-    Ok(())
-}
-
-fn fill_issue(
-    path: &std::path::Path,
-    check: SanityCheck,
-    mut dest: control_capnp::sanity_check_issue::Builder<'_>,
-) {
-    dest.set_path(path.as_os_str().as_bytes());
-    dest.set_check(match check {
-        SanityCheck::Exists => control_capnp::sanity_check_issue::Check::Exists,
-        SanityCheck::ReadableDir => control_capnp::sanity_check_issue::Check::ReadableDir,
-        SanityCheck::WritableDir => control_capnp::sanity_check_issue::Check::WritableDir,
-        SanityCheck::SameDevice => control_capnp::sanity_check_issue::Check::SameDevice,
-    });
 }
 
 #[derive(Clone)]
@@ -476,19 +436,12 @@ impl transfer::Server for TransferServer {
         let storage = Arc::clone(&self.storage);
         let states = Rc::clone(&self.states);
         Promise::from_future(async move {
-            let mut all_jobs = Vec::new();
-            for arena in storage.arenas() {
-                match storage.all_jobs(arena).await {
-                    Ok(jobs) => all_jobs.extend(jobs),
-                    Err(StorageError::UnknownArena(_)) => continue,
-                    Err(err) => return Err(from_storage_err(err)),
-                }
-            }
+            let all_jobs = collect_all_jobs(&storage).await?;
 
             let mut job_list = results.get().init_jobs(all_jobs.len() as u32);
             for (i, job_info) in all_jobs.into_iter().enumerate() {
                 let state = states.get(job_info.arena, job_info.jobid);
-                fill_job_info(&job_info, state, job_list.reborrow().get(i as u32));
+                convert::fill_job_info(&job_info, state, job_list.reborrow().get(i as u32));
             }
 
             Ok(())
@@ -504,16 +457,16 @@ impl transfer::Server for TransferServer {
         let states = Rc::clone(&self.states);
         Promise::from_future(async move {
             let params = params.get()?;
-            let arena = parse_arena(params.get_arena()?)?;
+            let arena = convert::parse_arena(params.get_arena()?)?;
             let pathid = PathId(params.get_pathid());
 
             if let Some(job_info) = storage
                 .job_for_pathid(arena, pathid)
                 .await
-                .map_err(from_storage_err)?
+                .map_err(convert::storage_err)?
             {
                 let state = states.get(job_info.arena, job_info.jobid);
-                fill_job_info(&job_info, state, results.get().init_job());
+                convert::fill_job_info(&job_info, state, results.get().init_job());
             }
 
             Ok(())
@@ -522,91 +475,133 @@ impl transfer::Server for TransferServer {
 
     fn subscribe(
         self: Rc<Self>,
-        _: transfer::SubscribeParams,
+        params: transfer::SubscribeParams,
         _: transfer::SubscribeResults,
     ) -> Promise<(), capnp::Error> {
-        Promise::err(capnp::Error::failed("todo".to_string()))
+        let rx = self.transfer.subscribe();
+        Promise::from_future(async move {
+            log::trace!("TransferServer::subscribe");
+            let subscriber = params.get()?.get_subscriber()?;
+            start_subscription(rx, subscriber).await
+        })
     }
 }
 
-fn fill_job_info(
-    source: &JobInfo,
-    state: TransferState,
-    mut dest: control_capnp::job_info::Builder<'_>,
-) {
-    dest.set_arena(source.arena.as_str());
-    dest.set_pathid(source.pathid.as_u64());
-    dest.set_id(source.jobid.as_u64());
-    fill_job(&source.job, dest.reborrow().init_job());
-    dest.set_state(to_capnp_transfer_state(state));
-    dest.set_failure_count(source.failure_count);
-    dest.set_backoff(source.backoff.map(|t| t.as_secs()).unwrap_or(0));
-}
-
-fn to_capnp_transfer_state(state: TransferState) -> control_capnp::TransferState {
-    match state {
-        TransferState::Idle => control_capnp::TransferState::Idle,
-        TransferState::Pending => control_capnp::TransferState::Pending,
-        TransferState::Running => control_capnp::TransferState::Running,
+async fn collect_all_jobs(storage: &Storage) -> Result<Vec<JobInfo>, capnp::Error> {
+    let mut all_jobs = Vec::new();
+    for arena in storage.arenas() {
+        match storage.all_jobs(arena).await {
+            Ok(jobs) => all_jobs.extend(jobs),
+            Err(StorageError::UnknownArena(_)) => continue,
+            Err(err) => return Err(convert::storage_err(err)),
+        }
     }
+    Ok(all_jobs)
 }
 
-fn fill_job(job: &Job, mut builder: control_capnp::job::Builder<'_>) {
-    builder.set_path(job.path().as_str());
-    builder.set_hash(&job.hash().0);
-}
+/// Forward notifications from rx to the subscriber in the background.
+///
+/// The spawned task remains as long as sending to the subscriber
+/// succeeds and the channel hasn't been closed.
+async fn start_subscription(
+    mut rx: broadcast::Receiver<TransferNotification>,
+    subscriber: transfer::subscriber::Client,
+) -> Result<(), capnp::Error> {
+    tokio::task::spawn_local(async move {
+        use tokio::sync::broadcast::error::RecvError;
 
-/// Straightforward conversion from storage error to capnp error
-/// that's just good enough to get started.
-fn from_storage_err(err: StorageError) -> capnp::Error {
-    capnp::Error::failed(format!("{err:?}"))
-}
+        loop {
+            match rx.recv().await {
+                Ok(notification) => {
+                    log::trace!("TransferServer::subscribe SEND {notification:?}");
+                    let mut request = subscriber.notify_request();
+                    convert::fill_notification(&notification, request.get().init_notification());
+                    if request.send().await.is_err() {
+                        return;
+                    }
+                }
+                Err(RecvError::Closed) => {
+                    log::trace!("TransferServer::subscribe CLOSED");
+                    return;
+                }
+                Err(RecvError::Lagged(_)) => {
+                    log::trace!("TransferServer::subscribe RESET due to lag");
 
-// These capnp parse_ functions are duplicates of these found in household.rs.
-//
-// TODO: consolidate these somewhere
+                    // Relieve pressure on the channel by dropping
+                    // queued events. The client should query the
+                    // current set of jobs to catch up.
+                    rx = rx.resubscribe();
+                    if subscriber.reset_request().send().await.is_err() {
+                        return;
+                    };
+                }
+            }
+        }
+    });
 
-fn parse_arena(reader: capnp::text::Reader<'_>) -> Result<Arena, capnp::Error> {
-    Ok(Arena::from(reader.to_str()?))
-}
-
-fn parse_path(reader: capnp::text::Reader<'_>) -> Result<Path, capnp::Error> {
-    Path::parse(reader.to_str()?).map_err(|e| capnp::Error::failed(e.to_string()))
-}
-
-fn parse_hash(hash: &[u8]) -> Result<Hash, capnp::Error> {
-    let hash: [u8; 32] = hash
-        .try_into()
-        .map_err(|_| capnp::Error::failed("invalid hash".to_string()))?;
-
-    Ok(Hash(hash))
-}
-
-fn parse_peer(reader: capnp::text::Reader<'_>) -> Result<Peer, capnp::Error> {
-    Ok(Peer::from(reader.to_str()?))
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::consensus::types::JobAction;
-    use crate::rpc::control::client;
+    use crate::rpc::control::control_capnp::transfer;
+    use crate::rpc::control::control_capnp::transfer_notification;
+    use crate::rpc::control::{client, control_capnp};
     use crate::rpc::testing::{self, HouseholdFixture};
     use crate::rpc::{PeerStatus, result_capnp};
     use assert_fs::TempDir;
     use assert_fs::prelude::PathChild;
     use realize_network::unixsocket;
-    use realize_storage::{JobProcessor, JobStatus, Mark, Notification};
-    use realize_types::{Peer, UnixTime};
+    use realize_storage::{Job, JobProcessor, JobStatus, Mark, Notification};
+    use realize_types::{Hash, Path, Peer, UnixTime};
     use std::collections::BTreeSet;
     use std::path::PathBuf;
     use std::time::{Duration, Instant};
     use tokio::sync::mpsc;
 
+    // Small subset of TransferNotification, to simplify parsing from
+    // capnp, in TxTransferSubscriber.
+    ///
+    // The full capnp messages for notifications are tested in the
+    // convert module.
+    #[derive(Clone, PartialEq, Debug)]
+    enum ReceivedNotification {
+        Pending,
+        Start,
+        Stop,
+
+        /// Other notification types that are not handled in this test
+        Other,
+    }
+
     #[derive(Clone, PartialEq, Debug)]
     enum TransferUpdates {
-        Reset(usize),
-        Notify(TransferNotification),
+        Reset,
+        Notify(ReceivedNotification),
+    }
+
+    /// Call TransferServer::subscribe and transform RPC method calls
+    /// into [TransferUpdates] to the returned channel receiver.
+    async fn subscribe_transfer(
+        transfer: &transfer::Client,
+    ) -> anyhow::Result<mpsc::Receiver<TransferUpdates>> {
+        let (tx, rx) = mpsc::channel(32);
+        let mut req = transfer.subscribe_request();
+        req.get()
+            .set_subscriber(TxTransferSubscriber::new(tx).as_client());
+        req.send().promise.await?;
+        Ok(rx)
+    }
+
+    /// Wait for the next [TransferUpdate] in the given receiver.
+    async fn next_update(
+        rx: &mut mpsc::Receiver<TransferUpdates>,
+    ) -> anyhow::Result<TransferUpdates> {
+        tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("subscriber channel closed unexpectedly"))
     }
 
     struct TxTransferSubscriber {
@@ -618,20 +613,45 @@ mod tests {
             Self { tx }
         }
 
-        fn as_client(self) -> control_capnp::transfer::subscriber::Client {
+        fn as_client(self) -> transfer::subscriber::Client {
             capnp_rpc::new_client(self)
         }
     }
 
-    impl control_capnp::transfer::subscriber::Server for TxTransferSubscriber {
+    impl transfer::subscriber::Server for TxTransferSubscriber {
         fn reset(
             self: Rc<Self>,
-            params: control_capnp::transfer::subscriber::ResetParams,
+            _: transfer::subscriber::ResetParams,
         ) -> Promise<(), capnp::Error> {
             let tx = self.tx.clone();
             Promise::from_future(async move {
-                let job_list = params.get().and_then(|p| p.get_jobs())?;
-                tx.send(TransferUpdates::Reset(job_list.len() as usize))
+                log::trace!("TransferSubscriber RECV RESET");
+                tx.send(TransferUpdates::Reset)
+                    .await
+                    .map_err(|_| capnp::Error::failed("channel closed".to_string()))?;
+
+                Ok(())
+            })
+        }
+
+        fn notify(
+            self: Rc<Self>,
+            params: transfer::subscriber::NotifyParams,
+        ) -> Promise<(), capnp::Error> {
+            let tx = self.tx.clone();
+            Promise::from_future(async move {
+                use transfer_notification::Which;
+
+                let reader = params.get().and_then(|p| p.get_notification())?;
+                let notif = match reader.which()? {
+                    Which::Pending(_) => ReceivedNotification::Pending,
+                    Which::Start(_) => ReceivedNotification::Start,
+                    Which::Stop(_) => ReceivedNotification::Stop,
+                    _ => ReceivedNotification::Other,
+                };
+                log::trace!("TransferSubscriber RECV {notif:?}");
+
+                tx.send(TransferUpdates::Notify(notif))
                     .await
                     .map_err(|_| capnp::Error::failed("channel closed".to_string()))?;
 
@@ -1347,11 +1367,11 @@ mod tests {
     }
 
     fn read_job_info(reader: control_capnp::job_info::Reader<'_>) -> anyhow::Result<JobInfo> {
-        let arena = parse_arena(reader.get_arena()?)?;
+        let arena = convert::parse_arena(reader.get_arena()?)?;
         let pathid = PathId(reader.get_pathid());
         let jobid = JobId(reader.get_id());
         let job_reader = reader.get_job()?;
-        let path = parse_path(job_reader.get_path()?)?;
+        let path = convert::parse_path(job_reader.get_path()?)?;
         let hash = parse_hash(job_reader.get_hash()?)?;
         let failure_count = reader.get_failure_count();
         let backoff = reader.get_backoff();
@@ -1369,6 +1389,14 @@ mod tests {
             failure_count,
             backoff,
         })
+    }
+
+    pub(crate) fn parse_hash(hash: &[u8]) -> Result<Hash, capnp::Error> {
+        let hash: [u8; 32] = hash
+            .try_into()
+            .map_err(|_| capnp::Error::failed("invalid hash".to_string()))?;
+
+        Ok(Hash(hash))
     }
 
     async fn read_all_jobs(transfer: &transfer::Client) -> anyhow::Result<Vec<JobInfo>> {
@@ -2114,7 +2142,7 @@ mod tests {
 
         for (expected_info, expected_state) in cases {
             let mut message = capnp::message::Builder::new_default();
-            fill_job_info(
+            convert::fill_job_info(
                 &expected_info,
                 expected_state,
                 message.init_root::<control_capnp::job_info::Builder>(),
@@ -2207,6 +2235,75 @@ mod tests {
                 let res = req.send().promise.await?;
                 assert!(res.get()?.has_job());
                 assert_eq!(read_job_info(res.get()?.get_job()?)?, job);
+
+                Ok::<(), anyhow::Error>(())
+            })
+            .await?;
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn transfer_subscribe_to_download() -> anyhow::Result<()> {
+        let mut fixture = Fixture::setup().await?;
+        fixture
+            .inner
+            .with_two_peers()
+            .await?
+            .interconnected()
+            .run(async |_, _| {
+                let a = HouseholdFixture::a();
+                let b = HouseholdFixture::b();
+                let arena = HouseholdFixture::test_arena();
+                let local = LocalSet::new();
+                let sockpath = fixture.bind_server(&local, a).await?;
+
+                local
+                    .run_until(async move {
+                        let control = client::connect(&sockpath).await?;
+                        let transfer = client::get_transfer(&control).await?;
+
+                        transfer.start_request().send().promise.await?;
+                        let mut rx = subscribe_transfer(&transfer).await?;
+
+                        fixture
+                            .inner
+                            .storage(a)?
+                            .set_arena_mark(arena, Mark::Keep)
+                            .await?;
+
+                        let content = "hello world";
+                        let _ = fixture
+                            .inner
+                            .write_file_and_wait(b, a, "foo", content)
+                            .await?;
+
+                        let update = next_update(&mut rx).await?;
+                        assert!(
+                            matches!(
+                                update,
+                                TransferUpdates::Notify(ReceivedNotification::Pending)
+                            ),
+                            "Expected Pending, got {update:?}"
+                        );
+                        let update = next_update(&mut rx).await?;
+                        assert!(
+                            matches!(update, TransferUpdates::Notify(ReceivedNotification::Start)),
+                            "Expected Start, got {update:?}"
+                        );
+                        let mut stopped = false;
+                        while !stopped {
+                            let update = next_update(&mut rx).await?;
+                            stopped = matches!(
+                                update,
+                                TransferUpdates::Notify(ReceivedNotification::Stop),
+                            );
+                            log::trace!("test RECV {update:?}");
+                        }
+
+                        Ok::<(), anyhow::Error>(())
+                    })
+                    .await?;
 
                 Ok::<(), anyhow::Error>(())
             })

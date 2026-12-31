@@ -50,8 +50,8 @@ interface Transfer {
   interface Subscriber {
     notify @0 (notification: TransferNotification) -> stream;
 
-    reset @1 (jobs: List(JobInfo)) -> stream;
-    # Provide a list of active jobs as catchup and as a
+    reset @1 () -> stream;
+    # Provide a list of all jobs as catchup and as a
     # way to reset the stream when the channel is full.
     #
     # Whenever sent, this should overwrite the state
@@ -65,21 +65,16 @@ struct TransferNotification {
   jobId @1: UInt64;
 
   union {
-    new @2: New;
-    start @3: Start;
-    finish @4: Finish;
-    updateByteCount @5: UpdateByteCount;
-    updateAction @6: UpdateAction;
+    pending @2: Void;
+    idle @3: Void;
+    start @4: Void;
+    stop @5: Stop;
+    updateByteCount @6: UpdateByteCount;
+    updateAction @7: UpdateAction;
   }
 
-  struct New {
-    job @0: Job;
-  }
-
-  struct Start {}
-  
-  struct Finish {
-    progress @0: JobProgress;
+  struct Stop {
+    status @0: JobStatus;
   }
 
   struct UpdateByteCount {
@@ -121,37 +116,20 @@ enum TransferState {
   running @2;
 }
 
-struct ByteProgress {
-  current @0: UInt64;
-  total @1: UInt64;
-}
-
-enum JobType {
-  download @0;
-  realize @1;
-  unrealize @2;
-}
-
-struct JobProgress {
-  type @0: Type;
-  message @1: Text;
-
-  enum Type {
-    pending @0;
-    running @1;
-    done @2;
-    abandoned @3;
-    cancelled @4;
-    failed @5;
-    noPeers @6;
+struct JobStatus {
+  union {
+    done @0: Void;
+    abandoned @1: Text;
+    cancelled @2: Void;
+    noPeers @3: Void;
+    failed @4: Void;
   }
 }
 
 enum JobAction {
-  none @0;
-  download @1;
-  verify @2;
-  repair @3;
+  download @0;
+  verify @1;
+  repair @2;
 }
 
 struct CreateArenaRequest {
