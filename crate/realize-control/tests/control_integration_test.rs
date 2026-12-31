@@ -4,7 +4,7 @@ use assert_fs::prelude::*;
 use realize_core::config::Config;
 use realize_core::setup::SetupHelper;
 
-use realize_storage::Notification;
+use realize_storage::{Mark, Notification};
 use realize_storage::config::CacheConfig;
 use realize_types::{Arena, Hash, Path, Peer, UnixTime};
 use std::path::PathBuf;
@@ -537,6 +537,157 @@ async fn transfer_list() -> anyhow::Result<()> {
 
             let output_str = String::from_utf8(output.stdout)?;
             assert_eq!("No transfer jobs\n", output_str);
+
+            Ok::<_, anyhow::Error>(())
+        })
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn transfer_reset_and_cancel() -> anyhow::Result<()> {
+    let local = LocalSet::new();
+    let fixture = Fixture::setup(&local).await?;
+
+    local
+        .run_until(async move {
+            // Stop transfer so jobs stay Pending while we inspect and manipulate them.
+            let stop_out = fixture
+                .control_command(&["transfer", "stop"])?
+                .output()
+                .await?;
+            assert!(
+                stop_out.status.success(),
+                "transfer stop failed: {stop_out:?}"
+            );
+
+            fixture
+                .setup
+                .storage
+                .set_arena_mark(fixture.arena, Mark::Keep)
+                .await?;
+            fixture.add_file_to_cache("dir/file1.txt").await?;
+
+            let jobs = fixture.setup.storage.all_jobs(fixture.arena).await?;
+            assert_eq!(jobs.len(), 1);
+            let initial = &jobs[0];
+
+            // Verify transfer list outputs "[myarena]/dir/file1.txt".
+            let output = fixture
+                .control_command(&["transfer", "list"])?
+                .output()
+                .await?;
+            assert!(output.status.success(), "transfer list failed: {output:?}");
+            let list_out = String::from_utf8(output.stdout)?;
+            assert!(
+                list_out.contains("Pending") && list_out.contains("[myarena]/dir/file1.txt"),
+                "unexpected transfer list output: {list_out:?}"
+            );
+
+            // Cancel the job.
+            let output = fixture
+                .control_command(&["transfer", "cancel", "[myarena]/dir/file1.txt"])?
+                .output()
+                .await?;
+            assert!(
+                output.status.success(),
+                "transfer cancel failed: {output:?}"
+            );
+            let stdout = String::from_utf8(output.stdout)?;
+            assert!(
+                stdout.contains("Transfer job cancelled: [myarena]/dir/file1.txt"),
+                "unexpected stdout: {stdout:?}"
+            );
+
+            let cancelled = fixture
+                .setup
+                .storage
+                .job_for_pathid(fixture.arena, initial.pathid)
+                .await?
+                .expect("job should still exist after cancel");
+            assert_ne!(cancelled.jobid, initial.jobid);
+            assert_eq!(cancelled.job, initial.job);
+            assert_eq!(cancelled.failure_count, 1);
+            assert_eq!(cancelled.backoff, None);
+
+            // transfer list should now show Failed / abandoned.
+            let output = fixture
+                .control_command(&["transfer", "list"])?
+                .output()
+                .await?;
+            assert!(output.status.success(), "transfer list failed: {output:?}");
+            let list_out = String::from_utf8(output.stdout)?;
+            assert!(
+                list_out.contains("Failed")
+                    && list_out.contains("[myarena]/dir/file1.txt")
+                    && list_out.contains("abandoned"),
+                "unexpected transfer list output after cancel: {list_out:?}"
+            );
+
+            // Reset the job.
+            let output = fixture
+                .control_command(&["transfer", "reset", "[myarena]/dir/file1.txt"])?
+                .output()
+                .await?;
+            assert!(output.status.success(), "transfer reset failed: {output:?}");
+            let stdout = String::from_utf8(output.stdout)?;
+            assert!(
+                stdout.contains("Transfer job reset: [myarena]/dir/file1.txt"),
+                "unexpected stdout: {stdout:?}"
+            );
+
+            let reset = fixture
+                .setup
+                .storage
+                .job_for_pathid(fixture.arena, initial.pathid)
+                .await?
+                .expect("job should still exist after reset");
+            assert_ne!(reset.jobid, cancelled.jobid);
+            assert_eq!(reset.job, initial.job);
+            assert_eq!(reset.failure_count, 0);
+            assert_eq!(reset.backoff, None);
+
+            // Missing job fails with exit code 1.
+            let output = fixture
+                .control_command(&["transfer", "cancel", "[myarena]/nonexistent.txt"])?
+                .output()
+                .await?;
+            assert_eq!(output.status.code(), Some(1));
+            let stderr = String::from_utf8(output.stderr)?;
+            assert!(
+                stderr.contains("No transfer job for [myarena]/nonexistent.txt"),
+                "unexpected stderr: {stderr:?}"
+            );
+
+            let output = fixture
+                .control_command(&["transfer", "reset", "[myarena]/nonexistent.txt"])?
+                .output()
+                .await?;
+            assert_eq!(output.status.code(), Some(1));
+            let stderr = String::from_utf8(output.stderr)?;
+            assert!(
+                stderr.contains("No transfer job for [myarena]/nonexistent.txt"),
+                "unexpected stderr: {stderr:?}"
+            );
+
+            // Invalid path format fails with exit code 1.
+            let output = fixture
+                .control_command(&["transfer", "reset", "myarena/dir/file1.txt"])?
+                .output()
+                .await?;
+            assert_eq!(output.status.code(), Some(1));
+            let stderr = String::from_utf8(output.stderr)?;
+            assert!(
+                stderr.contains("Invalid path"),
+                "unexpected stderr: {stderr:?}"
+            );
+
+            // Unknown arena fails with exit code 1.
+            let output = fixture
+                .control_command(&["transfer", "cancel", "[unknown]/dir/file1.txt"])?
+                .output()
+                .await?;
+            assert_eq!(output.status.code(), Some(1));
 
             Ok::<_, anyhow::Error>(())
         })

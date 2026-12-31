@@ -46,6 +46,8 @@ interface Transfer {
   isRunning @3 () -> (running: Bool);
   allJobs @4 () -> (jobs: List(JobInfo)); # List pending, active and failed jobs.
   getJob @5 (arena: Text, pathid: UInt64) -> (job: JobInfo);
+  resetJob @6 (arena: Text, path: Text) -> (found: Bool); # Reset a job so it is aborted and rescheduled.
+  cancelJob @7 (arena: Text, path: Text) -> (found: Bool); # Cancel a job so it is aborted and not rescheduled.
 
   interface Subscriber {
     notify @0 (notification: TransferNotification) -> stream;

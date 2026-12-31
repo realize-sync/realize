@@ -1,3 +1,5 @@
+use crate::JobId;
+use crate::StorageError;
 use crate::arena::blob::{BlobExt, BlobReadOperations};
 use crate::arena::cache::CacheReadOperations;
 use crate::arena::db::{AfterCommit, ArenaDatabase, Tag};
@@ -7,8 +9,7 @@ use crate::arena::tree::{TreeExt, TreeReadOperations, WritableOpenTree};
 use crate::arena::types::{Job, JobInfo, JobTableEntry, StorageJob};
 use crate::types::PathId;
 use crate::utils::holder::Holder;
-use crate::{JobId, StorageError};
-use realize_types::{Arena, ByteRanges, UnixTime};
+use realize_types::{Arena, ByteRanges, Path, UnixTime};
 use redb::{ReadableTable, Table};
 use std::sync::Arc;
 use tokio::sync::broadcast;
@@ -48,6 +49,52 @@ pub(crate) async fn jobinfo_for_pathid(
         let cache = txn.read_cache()?;
 
         build_jobinfo(&blobs, &cache, arena, pathid, entry)
+    })
+    .await
+}
+
+/// Reset the job for `path`, if any.
+///
+/// Overwrites the job table entry with the same job and a new [JobId],
+/// clearing `failure_count` and `backoff` so the engine aborts any
+/// running attempt and schedules a new one.
+///
+/// Returns true if a job existed for `path` and was reset.
+pub(crate) async fn reset_job(db: &Arc<ArenaDatabase>, path: &Path) -> Result<bool, StorageError> {
+    let path = path.clone();
+    db.write_with(move |txn| {
+        let Some(pathid) = txn.read_tree()?.resolve(&path)? else {
+            return Ok(false);
+        };
+        let changed = txn.write_jobs()?.reset(pathid)?;
+        if changed {
+            txn.commit()?;
+        }
+
+        Ok(changed)
+    })
+    .await
+}
+
+/// Cancel the job for `path`, if any.
+///
+/// Overwrites the job table entry with the same job and a new [JobId],
+/// setting `failure_count` to 1 and clearing `backoff` so the engine
+/// aborts any running attempt and does not schedule a new one.
+///
+/// Returns true if a job existed for `path` and was cancelled.
+pub(crate) async fn cancel_job(db: &Arc<ArenaDatabase>, path: &Path) -> Result<bool, StorageError> {
+    let path = path.clone();
+    db.write_with(move |txn| {
+        let Some(pathid) = txn.read_tree()?.resolve(&path)? else {
+            return Ok(false);
+        };
+        let changed = txn.write_jobs()?.cancel(pathid)?;
+        if changed {
+            txn.commit()?;
+        }
+
+        Ok(changed)
     })
     .await
 }
@@ -295,6 +342,14 @@ impl<'a> WritableOpenJob<'a> {
         self.insert_or_delete(tree, pathid, job)
     }
 
+    /// Allocate and persist the next unique [JobId].
+    fn next_job_id(&mut self) -> Result<JobId, StorageError> {
+        let jobid = JobId(self.id_table.get(())?.map(|e| e.value()).unwrap_or(0) + 1);
+        self.id_table.insert((), jobid.0)?;
+
+        Ok(jobid)
+    }
+
     /// Insert or delete a job entry to correspond to `job`.
     ///
     /// If there's already an entry with `job` does nothing and return
@@ -318,8 +373,7 @@ impl<'a> WritableOpenJob<'a> {
 
         match job {
             Some(job) => {
-                let jobid = JobId(self.id_table.get(())?.map(|e| e.value()).unwrap_or(0) + 1);
-                self.id_table.insert((), jobid.0)?;
+                let jobid = self.next_job_id()?;
 
                 log::trace!("[{}] Job #{jobid} for {pathid}: {job:?}", self.tag,);
                 tree.insert_and_incref(
@@ -351,6 +405,64 @@ impl<'a> WritableOpenJob<'a> {
                 }
             }
         }
+    }
+
+    /// Reset the job for `pathid` so it is aborted and rescheduled.
+    ///
+    /// Overwrites the existing [JobTableEntry] with the same job and a
+    /// new [JobId], setting `failure_count` to 0 and clearing `backoff`.
+    ///
+    /// Returns true if an entry existed at `pathid` and was updated.
+    pub(crate) fn reset(&mut self, pathid: PathId) -> Result<bool, StorageError> {
+        let Some(existing) = self.get_at_pathid(pathid)? else {
+            return Ok(false);
+        };
+        let jobid = self.next_job_id()?;
+        log::debug!(
+            "[{}] Reset job #{} -> #{jobid} for {pathid}: {:?}",
+            self.tag,
+            existing.jobid,
+            existing.job
+        );
+        self.job_table.insert(
+            pathid,
+            Holder::with_content(JobTableEntry::new(jobid, existing.job))?,
+        )?;
+        self.events.push(JobEvent::Created(pathid));
+
+        Ok(true)
+    }
+
+    /// Cancel the job for `pathid` so it is aborted and not rescheduled.
+    ///
+    /// Overwrites the existing [JobTableEntry] with the same job and a
+    /// new [JobId], setting `failure_count` to 1 and clearing `backoff`.
+    ///
+    /// Returns true if an entry existed at `pathid` and was updated.
+    pub(crate) fn cancel(&mut self, pathid: PathId) -> Result<bool, StorageError> {
+        let Some(existing) = self.get_at_pathid(pathid)? else {
+            return Ok(false);
+        };
+        let jobid = self.next_job_id()?;
+        log::debug!(
+            "[{}] Cancel job #{} -> #{jobid} for {pathid}: {:?}",
+            self.tag,
+            existing.jobid,
+            existing.job
+        );
+        self.job_table.insert(
+            pathid,
+            Holder::with_content(JobTableEntry {
+                jobid,
+                job: existing.job,
+                failure_count: 1,
+                backoff: None,
+            })?,
+        )?;
+        self.events
+            .push(JobEvent::Cancelled(pathid, existing.jobid));
+
+        Ok(true)
     }
 
     /// Check a job reported as done, update the database.
@@ -1576,6 +1688,203 @@ mod tests {
             None
         );
         assert_eq!(jobinfo_for_pathid(&fixture.db, PathId(999)).await?, None);
+
+        Ok(())
+    }
+
+    #[test]
+    fn reset_replaces_entry_and_broadcasts_created() -> anyhow::Result<()> {
+        let fixture = Fixture::setup()?;
+        let mut sub = fixture.db.jobs().subscribe();
+        let path = some_path();
+        let job = download_job(&path, VERSION_1);
+
+        let txn = fixture.db.begin_write()?;
+        let pathid = fixture.create_file(&txn, &path)?;
+        txn.commit()?;
+        assert_eq!(JobEvent::Created(pathid), sub.blocking_recv()?);
+
+        // Fail the job with a backoff.
+        let backoff = UnixTime::from_secs(1234567890);
+        let txn = fixture.db.begin_write()?;
+        assert!(
+            txn.write_jobs()?
+                .mark_failed(pathid, JobId(1), Some(&backoff))?
+        );
+        assert!(
+            txn.write_jobs()?
+                .mark_failed(pathid, JobId(1), Some(&backoff))?
+        );
+        txn.commit()?;
+
+        // Reset allocates a new JobId, clears failure_count and backoff, and emits Created.
+        let txn = fixture.db.begin_write()?;
+        assert!(txn.write_jobs()?.reset(pathid)?);
+        txn.commit()?;
+
+        assert_eq!(JobEvent::Created(pathid), sub.blocking_recv()?);
+        assert!(sub.is_empty());
+
+        let txn = fixture.db.begin_read()?;
+        assert_eq!(
+            txn.read_jobs()?.get_at_pathid(pathid)?,
+            Some(JobTableEntry {
+                jobid: JobId(2),
+                job: job.clone(),
+                failure_count: 0,
+                backoff: None,
+            })
+        );
+        drop(txn);
+
+        // Resetting a fresh job also allocates a new JobId and emits Created.
+        let txn = fixture.db.begin_write()?;
+        assert!(txn.write_jobs()?.reset(pathid)?);
+        txn.commit()?;
+
+        assert_eq!(JobEvent::Created(pathid), sub.blocking_recv()?);
+        let txn = fixture.db.begin_read()?;
+        assert_eq!(
+            txn.read_jobs()?.get_at_pathid(pathid)?,
+            Some(JobTableEntry {
+                jobid: JobId(3),
+                job,
+                failure_count: 0,
+                backoff: None,
+            })
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn reset_ignores_nonexistent_job() -> anyhow::Result<()> {
+        let fixture = Fixture::setup()?;
+        let sub = fixture.db.jobs().subscribe();
+
+        let txn = fixture.db.begin_write()?;
+        assert!(!txn.write_jobs()?.reset(PathId(999))?);
+        txn.commit()?;
+
+        assert!(sub.is_empty());
+
+        Ok(())
+    }
+
+    #[test]
+    fn cancel_replaces_entry_and_broadcasts_cancelled() -> anyhow::Result<()> {
+        let fixture = Fixture::setup()?;
+        let mut sub = fixture.db.jobs().subscribe();
+        let path = some_path();
+        let job = download_job(&path, VERSION_1);
+
+        let txn = fixture.db.begin_write()?;
+        let pathid = fixture.create_file(&txn, &path)?;
+        txn.commit()?;
+        assert_eq!(JobEvent::Created(pathid), sub.blocking_recv()?);
+
+        // Give the job failures and a backoff.
+        let backoff = UnixTime::from_secs(1234567890);
+        let txn = fixture.db.begin_write()?;
+        assert!(
+            txn.write_jobs()?
+                .mark_failed(pathid, JobId(1), Some(&backoff))?
+        );
+        assert!(
+            txn.write_jobs()?
+                .mark_failed(pathid, JobId(1), Some(&backoff))?
+        );
+        txn.commit()?;
+
+        // Cancel allocates a new JobId, sets failure_count = 1, clears backoff,
+        // and emits Cancelled with the previous JobId.
+        let txn = fixture.db.begin_write()?;
+        assert!(txn.write_jobs()?.cancel(pathid)?);
+        txn.commit()?;
+
+        assert_eq!(JobEvent::Cancelled(pathid, JobId(1)), sub.blocking_recv()?);
+        assert!(sub.is_empty());
+
+        let txn = fixture.db.begin_read()?;
+        assert_eq!(
+            txn.read_jobs()?.get_at_pathid(pathid)?,
+            Some(JobTableEntry {
+                jobid: JobId(2),
+                job,
+                failure_count: 1,
+                backoff: None,
+            })
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn cancel_ignores_nonexistent_job() -> anyhow::Result<()> {
+        let fixture = Fixture::setup()?;
+        let sub = fixture.db.jobs().subscribe();
+
+        let txn = fixture.db.begin_write()?;
+        assert!(!txn.write_jobs()?.cancel(PathId(999))?);
+        txn.commit()?;
+
+        assert!(sub.is_empty());
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reset_job_and_cancel_job_by_path() -> anyhow::Result<()> {
+        let fixture = Fixture::setup()?;
+        let mut sub = fixture.db.jobs().subscribe();
+        let path = Path::parse("dir/file.txt")?;
+        let no_job_path = Path::parse("nojob.txt")?;
+        let missing_path = Path::parse("missing.txt")?;
+
+        let txn = fixture.db.begin_write()?;
+        let pathid = fixture.create_file(&txn, &path)?;
+        fixture.create_file_with_mark(&txn, &no_job_path, Mark::Default)?;
+        txn.commit()?;
+        assert_eq!(JobEvent::Created(pathid), sub.recv().await?);
+
+        // Missing path and path without a job return false without emitting events.
+        assert!(!reset_job(&fixture.db, &missing_path).await?);
+        assert!(!cancel_job(&fixture.db, &missing_path).await?);
+        assert!(!reset_job(&fixture.db, &no_job_path).await?);
+        assert!(!cancel_job(&fixture.db, &no_job_path).await?);
+        assert!(sub.is_empty());
+
+        // Cancel existing job.
+        assert!(cancel_job(&fixture.db, &path).await?);
+        assert_eq!(JobEvent::Cancelled(pathid, JobId(1)), sub.recv().await?);
+        assert_eq!(
+            jobinfo_for_pathid(&fixture.db, pathid).await?,
+            Some(JobInfo {
+                arena: fixture.db.arena(),
+                pathid,
+                jobid: JobId(2),
+                job: Job::Download(path.clone(), VERSION_1),
+                failure_count: 1,
+                backoff: None,
+                availability: Some((0, 10)),
+            })
+        );
+
+        // Reset the cancelled job.
+        assert!(reset_job(&fixture.db, &path).await?);
+        assert_eq!(JobEvent::Created(pathid), sub.recv().await?);
+        assert_eq!(
+            jobinfo_for_pathid(&fixture.db, pathid).await?,
+            Some(JobInfo {
+                arena: fixture.db.arena(),
+                pathid,
+                jobid: JobId(3),
+                job: Job::Download(path, VERSION_1),
+                failure_count: 0,
+                backoff: None,
+                availability: Some((0, 10)),
+            })
+        );
 
         Ok(())
     }

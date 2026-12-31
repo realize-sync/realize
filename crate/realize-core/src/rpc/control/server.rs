@@ -473,6 +473,48 @@ impl transfer::Server for TransferServer {
         })
     }
 
+    fn reset_job(
+        self: Rc<Self>,
+        params: transfer::ResetJobParams,
+        mut results: transfer::ResetJobResults,
+    ) -> Promise<(), capnp::Error> {
+        let storage = Arc::clone(&self.storage);
+        Promise::from_future(async move {
+            let params = params.get()?;
+            let arena = convert::parse_arena(params.get_arena()?)?;
+            let path = convert::parse_path(params.get_path()?)?;
+
+            let found = storage
+                .reset_job(arena, &path)
+                .await
+                .map_err(convert::storage_err)?;
+            results.get().set_found(found);
+
+            Ok(())
+        })
+    }
+
+    fn cancel_job(
+        self: Rc<Self>,
+        params: transfer::CancelJobParams,
+        mut results: transfer::CancelJobResults,
+    ) -> Promise<(), capnp::Error> {
+        let storage = Arc::clone(&self.storage);
+        Promise::from_future(async move {
+            let params = params.get()?;
+            let arena = convert::parse_arena(params.get_arena()?)?;
+            let path = convert::parse_path(params.get_path()?)?;
+
+            let found = storage
+                .cancel_job(arena, &path)
+                .await
+                .map_err(convert::storage_err)?;
+            results.get().set_found(found);
+
+            Ok(())
+        })
+    }
+
     fn subscribe(
         self: Rc<Self>,
         params: transfer::SubscribeParams,
@@ -2385,6 +2427,146 @@ mod tests {
                         Ok::<(), anyhow::Error>(())
                     })
                     .await?;
+
+                Ok::<(), anyhow::Error>(())
+            })
+            .await?;
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn transfer_reset_and_cancel_job() -> anyhow::Result<()> {
+        let fixture = Fixture::setup().await?;
+        let arena = HouseholdFixture::test_arena();
+        let peer = HouseholdFixture::a();
+        let local = LocalSet::new();
+        let storage = fixture.inner.storage(peer)?;
+        let sockpath = fixture.bind_server(&local, peer).await?;
+
+        local
+            .run_until(async move {
+                let control = client::connect(&sockpath).await?;
+                let transfer = client::get_transfer(&control).await?;
+
+                // Keep transfer disabled so the job stays Pending while we inspect it.
+                transfer.shutdown_request().send().promise.await?;
+                storage.set_arena_mark(arena, Mark::Keep).await?;
+
+                let path = Path::parse("dir/foo")?;
+                let hash = Hash([1; 32]);
+                storage
+                    .update(
+                        Peer::from("other"),
+                        Notification::Add {
+                            arena,
+                            index: 1,
+                            path: path.clone(),
+                            mtime: UnixTime::from_secs(1234567890),
+                            size: 100,
+                            hash: hash.clone(),
+                        },
+                    )
+                    .await?;
+
+                // Wait for Transfer to pick up the job as Pending.
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let initial = loop {
+                    let jobs = read_all_jobs_with_state(&transfer).await?;
+                    if let [(job, TransferState::Pending)] = jobs.as_slice() {
+                        break job.clone();
+                    }
+                    anyhow::ensure!(
+                        Instant::now() < deadline,
+                        "timed out waiting for job to become Pending; got {jobs:?}"
+                    );
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                };
+
+                // Cancel the job via RPC.
+                let mut cancel_req = transfer.cancel_job_request();
+                cancel_req.get().set_arena(arena.as_str());
+                cancel_req.get().set_path(path.as_str());
+                let cancel_res = cancel_req.send().promise.await?;
+                assert!(cancel_res.get()?.get_found());
+
+                // Engine aborts the pending job and leaves the new JobId Idle with failure_count = 1.
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let cancelled = loop {
+                    let jobs = read_all_jobs_with_state(&transfer).await?;
+                    if let [(job, TransferState::Idle)] = jobs.as_slice()
+                        && job.jobid != initial.jobid
+                    {
+                        break job.clone();
+                    }
+                    anyhow::ensure!(
+                        Instant::now() < deadline,
+                        "timed out waiting for cancelled job to become Idle; got {jobs:?}"
+                    );
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                };
+                assert_eq!(cancelled.job, initial.job);
+                assert_eq!(cancelled.failure_count, 1);
+                assert_eq!(cancelled.backoff, None);
+
+                // Reset the cancelled job via RPC.
+                let mut reset_req = transfer.reset_job_request();
+                reset_req.get().set_arena(arena.as_str());
+                reset_req.get().set_path(path.as_str());
+                let reset_res = reset_req.send().promise.await?;
+                assert!(reset_res.get()?.get_found());
+
+                // Engine schedules the new JobId with failure_count = 0 (Pending while transfer is off).
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let reset = loop {
+                    let jobs = read_all_jobs_with_state(&transfer).await?;
+                    if let [(job, TransferState::Pending)] = jobs.as_slice()
+                        && job.jobid != cancelled.jobid
+                    {
+                        break job.clone();
+                    }
+                    anyhow::ensure!(
+                        Instant::now() < deadline,
+                        "timed out waiting for reset job to become Pending; got {jobs:?}"
+                    );
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                };
+                assert_eq!(reset.job, initial.job);
+                assert_eq!(reset.failure_count, 0);
+                assert_eq!(reset.backoff, None);
+
+                // Missing job returns found = false.
+                let mut cancel_missing = transfer.cancel_job_request();
+                cancel_missing.get().set_arena(arena.as_str());
+                cancel_missing.get().set_path("nonexistent");
+                assert!(!cancel_missing.send().promise.await?.get()?.get_found());
+
+                let mut reset_missing = transfer.reset_job_request();
+                reset_missing.get().set_arena(arena.as_str());
+                reset_missing.get().set_path("nonexistent");
+                assert!(!reset_missing.send().promise.await?.get()?.get_found());
+
+                // Unknown arena returns an RPC error.
+                let mut cancel_unknown = transfer.cancel_job_request();
+                cancel_unknown.get().set_arena("unknown_arena");
+                cancel_unknown.get().set_path(path.as_str());
+                assert!(cancel_unknown.send().promise.await.is_err());
+
+                let mut reset_unknown = transfer.reset_job_request();
+                reset_unknown.get().set_arena("unknown_arena");
+                reset_unknown.get().set_path(path.as_str());
+                assert!(reset_unknown.send().promise.await.is_err());
+
+                // Invalid path returns an RPC error.
+                let mut cancel_invalid = transfer.cancel_job_request();
+                cancel_invalid.get().set_arena(arena.as_str());
+                cancel_invalid.get().set_path("../invalid");
+                assert!(cancel_invalid.send().promise.await.is_err());
+
+                let mut reset_invalid = transfer.reset_job_request();
+                reset_invalid.get().set_arena(arena.as_str());
+                reset_invalid.get().set_path("../invalid");
+                assert!(reset_invalid.send().promise.await.is_err());
 
                 Ok::<(), anyhow::Error>(())
             })

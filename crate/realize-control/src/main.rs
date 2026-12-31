@@ -71,6 +71,16 @@ enum TransferCommands {
     IsRunning,
     /// List transfer jobs
     List,
+    /// Reset a transfer job so it is aborted and rescheduled
+    Reset {
+        /// Transfer job path in the format "[{arena}]/{path}"
+        path: String,
+    },
+    /// Cancel a transfer job so it is aborted and not rescheduled
+    Cancel {
+        /// Transfer job path in the format "[{arena}]/{path}"
+        path: String,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -231,6 +241,12 @@ async fn execute(cli: Cli, output: &Output) -> anyhow::Result<i32> {
                     }
                     TransferCommands::List => {
                         transfer_cmd::execute_transfer_list(&control, output).await
+                    }
+                    TransferCommands::Reset { path } => {
+                        transfer_cmd::execute_transfer_reset(&control, &path, output).await
+                    }
+                    TransferCommands::Cancel { path } => {
+                        transfer_cmd::execute_transfer_cancel(&control, &path, output).await
                     }
                 },
 

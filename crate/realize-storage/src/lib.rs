@@ -337,6 +337,33 @@ impl Storage {
         arena::job::jobinfo_for_pathid(&db, pathid).await
     }
 
+    /// Reset the job for the given path, if any.
+    ///
+    /// This forces the job to restart from scratch, forgetting any
+    /// failures.
+    ///
+    /// Returns true if a job existed for `path` and was reset.
+    pub async fn reset_job(&self, arena: Arena, path: &Path) -> Result<bool, StorageError> {
+        let db = self.arena_db(arena)?;
+
+        arena::job::reset_job(&db, path).await
+    }
+
+    /// Cancel the job for the given path, if any.
+    ///
+    /// This stops processing for the job and makes sure it won't be
+    /// scheduled again.
+    ///
+    /// The job is given a new job id with a `failure_count` to 1 and
+    /// no `backoff` time, meaning that it will never be retried.
+    ///
+    /// Returns true if a job existed for `path` and was cancelled.
+    pub async fn cancel_job(&self, arena: Arena, path: &Path) -> Result<bool, StorageError> {
+        let db = self.arena_db(arena)?;
+
+        arena::job::cancel_job(&db, path).await
+    }
+
     /// Return the [ArenaDatabase] for the given arena.
     fn arena_db(&self, arena: Arena) -> Result<Arc<ArenaDatabase>, StorageError> {
         Ok(self
@@ -540,6 +567,78 @@ mod tests {
         drop(watch);
         drop(fixture);
         assert!(weak_storage.upgrade().is_none());
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reset_and_cancel_job() -> anyhow::Result<()> {
+        let fixture = Fixture::setup().await?;
+        let arena = fixture.arena;
+        let path = Path::parse("file.bin")?;
+        let hash = realize_types::Hash([4u8; 32]);
+
+        fixture.storage.set_arena_mark(arena, Mark::Keep).await?;
+        fixture
+            .storage
+            .update(
+                Peer::from("remote"),
+                Notification::Add {
+                    arena,
+                    index: 1,
+                    path: path.clone(),
+                    mtime: realize_types::UnixTime::from_secs(1234567890),
+                    size: 100,
+                    hash: hash.clone(),
+                },
+            )
+            .await?;
+
+        let jobs = fixture.storage.all_jobs(arena).await?;
+        assert_eq!(jobs.len(), 1);
+        let initial = &jobs[0];
+        assert_eq!(initial.failure_count, 0);
+        assert_eq!(initial.backoff, None);
+
+        // Cancel sets failure_count = 1, clears backoff, and assigns a new JobId.
+        assert!(fixture.storage.cancel_job(arena, &path).await?);
+        let cancelled = fixture
+            .storage
+            .job_for_pathid(arena, initial.pathid)
+            .await?
+            .expect("job should still exist after cancel");
+        assert_ne!(cancelled.jobid, initial.jobid);
+        assert_eq!(cancelled.job, initial.job);
+        assert_eq!(cancelled.failure_count, 1);
+        assert_eq!(cancelled.backoff, None);
+
+        // Reset sets failure_count = 0, clears backoff, and assigns a new JobId.
+        assert!(fixture.storage.reset_job(arena, &path).await?);
+        let reset = fixture
+            .storage
+            .job_for_pathid(arena, initial.pathid)
+            .await?
+            .expect("job should still exist after reset");
+        assert_ne!(reset.jobid, cancelled.jobid);
+        assert_eq!(reset.job, initial.job);
+        assert_eq!(reset.failure_count, 0);
+        assert_eq!(reset.backoff, None);
+
+        // Nonexistent path returns Ok(false).
+        let missing = Path::parse("missing.bin")?;
+        assert!(!fixture.storage.cancel_job(arena, &missing).await?);
+        assert!(!fixture.storage.reset_job(arena, &missing).await?);
+
+        // Unknown arena returns Err(StorageError::UnknownArena).
+        let unknown = Arena::from("unknown");
+        assert!(matches!(
+            fixture.storage.cancel_job(unknown, &path).await,
+            Err(StorageError::UnknownArena(a)) if a == unknown
+        ));
+        assert!(matches!(
+            fixture.storage.reset_job(unknown, &path).await,
+            Err(StorageError::UnknownArena(a)) if a == unknown
+        ));
 
         Ok(())
     }

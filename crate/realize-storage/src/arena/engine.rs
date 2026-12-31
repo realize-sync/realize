@@ -1526,4 +1526,100 @@ mod tests {
 
         Ok(())
     }
+
+    struct SendOnDrop(mpsc::UnboundedSender<JobId>, JobId);
+
+    impl Drop for SendOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.send(self.1);
+        }
+    }
+
+    #[tokio::test]
+    async fn reset_job_aborts_running_and_schedules_new_job() -> anyhow::Result<()> {
+        let fixture = Fixture::setup()?;
+        let path = Path::parse("reset.txt")?;
+        let pathid = fixture.create_file(&path)?;
+
+        let (started_tx, mut started_rx) = mpsc::unbounded_channel();
+        let (aborted_tx, mut aborted_rx) = mpsc::unbounded_channel();
+        let engine = Engine::new(&fixture.db, never_retry, move |_, jobid, _| {
+            let started_tx = started_tx.clone();
+            let aborted_tx = aborted_tx.clone();
+            async move {
+                let _ = started_tx.send(jobid);
+                if jobid == JobId(1) {
+                    let _guard = SendOnDrop(aborted_tx, jobid);
+                    std::future::pending::<()>().await;
+                }
+                Ok(JobStatus::Done)
+            }
+        });
+        let handle = engine.start();
+
+        // First attempt (JobId(1)) starts and hangs.
+        assert_eq!(JobId(1), time::timeout(TIMEOUT, started_rx.recv()).await?.unwrap());
+
+        // Reset aborts JobId(1) and schedules JobId(2), which succeeds.
+        assert!(crate::arena::job::reset_job(&fixture.db, &path).await?);
+        assert_eq!(JobId(1), time::timeout(TIMEOUT, aborted_rx.recv()).await?.unwrap());
+        assert_eq!(JobId(2), time::timeout(TIMEOUT, started_rx.recv()).await?.unwrap());
+        fixture
+            .wait_until(|| Ok(fixture.get_job(pathid)?.is_none()))
+            .await?;
+
+        handle.stop().await?;
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cancel_job_aborts_running_and_does_not_reschedule() -> anyhow::Result<()> {
+        let fixture = Fixture::setup()?;
+        let path = Path::parse("cancel.txt")?;
+        let pathid = fixture.create_file(&path)?;
+
+        let (started_tx, mut started_rx) = mpsc::unbounded_channel();
+        let (aborted_tx, mut aborted_rx) = mpsc::unbounded_channel();
+        let engine = Engine::new(&fixture.db, always_retry, move |_, jobid, _| {
+            let started_tx = started_tx.clone();
+            let aborted_tx = aborted_tx.clone();
+            async move {
+                let _ = started_tx.send(jobid);
+                let _guard = SendOnDrop(aborted_tx, jobid);
+                std::future::pending::<()>().await;
+                #[allow(unreachable_code)]
+                Ok(JobStatus::Done)
+            }
+        });
+        let handle = engine.start();
+
+        // First attempt (JobId(1)) starts and hangs.
+        assert_eq!(JobId(1), time::timeout(TIMEOUT, started_rx.recv()).await?.unwrap());
+
+        // Cancel aborts JobId(1) and leaves JobId(2) abandoned (failure_count = 1, backoff = None).
+        assert!(crate::arena::job::cancel_job(&fixture.db, &path).await?);
+        assert_eq!(JobId(1), time::timeout(TIMEOUT, aborted_rx.recv()).await?.unwrap());
+
+        assert_eq!(
+            Some(JobTableEntry {
+                jobid: JobId(2),
+                job: download_job(&path, VERSION_1),
+                failure_count: 1,
+                backoff: None,
+            }),
+            fixture.get_job(pathid)?
+        );
+
+        // No new job should be scheduled.
+        assert!(
+            time::timeout(Duration::from_millis(100), started_rx.recv())
+                .await
+                .is_err()
+        );
+
+        handle.stop().await?;
+
+        Ok(())
+    }
 }
