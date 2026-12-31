@@ -1,8 +1,9 @@
 use crate::output::{Output, OutputMode, StyledObjectExt};
 use anyhow::Result;
-use indicatif::HumanBytes;
+use indicatif::{HumanBytes, HumanDuration};
 use realize_core::rpc::control::client;
 use realize_core::rpc::control::control_capnp::{self, TransferState};
+use realize_types::UnixTime;
 
 /// Execute the transfer start command
 pub(crate) async fn execute_transfer_start(
@@ -73,6 +74,17 @@ pub(crate) async fn execute_transfer_list(
             }
             TransferState::Running => output.for_stdout("Download").progress(),
         };
+        let backoff = UnixTime::from_secs(job.get_backoff());
+        let now = UnixTime::now();
+        let retry = if job.get_failure_count() == 0 || job.get_state()? == TransferState::Running {
+            "".to_string()
+        } else if backoff > now {
+            format!(" retry in {}", HumanDuration(backoff.duration_since(now)))
+        } else if backoff != UnixTime::ZERO {
+            " will retry".to_string()
+        } else {
+            " abandoned".to_string()
+        };
         let progress = if job.get_total_bytes() > 0 {
             let total = HumanBytes(job.get_total_bytes());
             let avail = HumanBytes(job.get_available_bytes());
@@ -83,7 +95,7 @@ pub(crate) async fn execute_transfer_list(
             "".to_string()
         };
 
-        output.print_info(format!("{status:<9} [{arena}]/{path}{progress}"));
+        output.print_info(format!("{status:<9} [{arena}]/{path}{retry}{progress}"));
     }
 
     Ok(0)
