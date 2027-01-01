@@ -1310,7 +1310,7 @@ dependencies = [
 
 [[package]]
 name = "realize-control"
-version = "0.1.0"
+version = "0.2.0-alpha"
 dependencies = [
  "anyhow",
  "assert_fs",
@@ -1332,7 +1332,7 @@ dependencies = [
 
 [[package]]
 name = "realize-core"
-version = "0.1.0"
+version = "0.2.0-alpha"
 dependencies = [
  "anyhow",
  "assert_cmd",
@@ -1374,7 +1374,7 @@ dependencies = [
 
 [[package]]
 name = "realize-daemon"
-version = "0.1.0"
+version = "0.2.0-alpha"
 dependencies = [
  "anyhow",
  "assert_cmd",
@@ -1403,7 +1403,7 @@ dependencies = [
 
 [[package]]
 name = "realize-network"
-version = "0.1.0"
+version = "0.2.0-alpha"
 dependencies = [
  "anyhow",
  "assert_fs",
@@ -1428,7 +1428,7 @@ dependencies = [
 
 [[package]]
 name = "realize-storage"
-version = "0.1.0"
+version = "0.2.0-alpha"
 dependencies = [
  "anyhow",
  "assert_fs",
@@ -1459,7 +1459,7 @@ dependencies = [
 
 [[package]]
 name = "realize-types"
-version = "0.1.0"
+version = "0.2.0-alpha"
 dependencies = [
  "anyhow",
  "base64",
