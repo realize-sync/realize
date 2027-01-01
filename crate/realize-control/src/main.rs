@@ -3,11 +3,14 @@ use crate::transfer::TransferJobStatus;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use output::OutputMode;
-use realize_core::{rpc::control::client, utils::logging};
+use realize_core::rpc::control::client;
+use realize_core::utils::logging;
+use realize_types::{Arena, Path};
 use std::path::PathBuf;
 use tokio::task::LocalSet;
 
 mod arena_cmd;
+mod arg;
 mod attr_cmd;
 mod output;
 mod peer_cmd;
@@ -86,12 +89,14 @@ enum TransferCommands {
     /// Reset a transfer job so it is aborted and rescheduled
     Reset {
         /// Transfer job path in the format "[{arena}]/{path}"
-        path: String,
+        #[arg(value_parser = arg::parse_arena_path)]
+        path: (Arena, Path),
     },
     /// Cancel a transfer job so it is aborted and not rescheduled
     Cancel {
         /// Transfer job path in the format "[{arena}]/{path}"
-        path: String,
+        #[arg(value_parser = arg::parse_arena_path)]
+        path: (Arena, Path),
     },
 }
 
@@ -322,4 +327,57 @@ async fn execute(cli: Cli, output: &Output) -> anyhow::Result<i32> {
         .await?;
 
     Ok(status)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_transfer_reset_valid_path() -> anyhow::Result<()> {
+        let cli = Cli::try_parse_from(["realize", "transfer", "reset", "[myarena]/dir/file.txt"])?;
+        match cli.command {
+            Commands::Transfer {
+                command: TransferCommands::Reset { path },
+            } => {
+                assert_eq!(path, (Arena::from("myarena"), Path::parse("dir/file.txt")?));
+            }
+            other => anyhow::bail!("unexpected command: {other:?}"),
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn parse_transfer_cancel_valid_path() -> anyhow::Result<()> {
+        let cli = Cli::try_parse_from(["realize", "transfer", "cancel", "[myarena]/dir/file.txt"])?;
+        match cli.command {
+            Commands::Transfer {
+                command: TransferCommands::Cancel { path },
+            } => {
+                assert_eq!(path, (Arena::from("myarena"), Path::parse("dir/file.txt")?));
+            }
+            other => anyhow::bail!("unexpected command: {other:?}"),
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn parse_transfer_reset_invalid_path() -> anyhow::Result<()> {
+        let err = Cli::try_parse_from(["realize", "transfer", "reset", "myarena/dir/file.txt"])
+            .unwrap_err();
+        assert!(err.to_string().contains("Invalid path"), "{err}");
+
+        Ok(())
+    }
+
+    #[test]
+    fn parse_transfer_cancel_invalid_path() -> anyhow::Result<()> {
+        let err = Cli::try_parse_from(["realize", "transfer", "cancel", "myarena/dir/file.txt"])
+            .unwrap_err();
+        assert!(err.to_string().contains("Invalid path"), "{err}");
+
+        Ok(())
+    }
 }

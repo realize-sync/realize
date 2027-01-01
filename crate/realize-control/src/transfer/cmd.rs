@@ -3,7 +3,7 @@ use crate::transfer::{TransferJob, TransferJobStatus};
 use anyhow::Result;
 use realize_core::rpc::control::client;
 use realize_core::rpc::control::control_capnp::{self};
-use realize_types::Path;
+use realize_types::{Arena, Path};
 use std::collections::HashSet;
 
 /// Execute the transfer start command
@@ -49,13 +49,12 @@ pub(crate) async fn execute_transfer_is_running(
 /// Execute the transfer reset command
 pub(crate) async fn execute_transfer_reset(
     control: &control_capnp::control::Client,
-    path: &str,
+    (arena, path): &(Arena, Path),
     output: &Output,
 ) -> Result<i32> {
-    let (arena, path) = parse_arena_path(path)?;
     let transfer = client::get_transfer(control).await?;
     let mut request = transfer.reset_job_request();
-    request.get().set_arena(arena);
+    request.get().set_arena(arena.as_str());
     request.get().set_path(path.as_str());
     let res = request.send().promise.await?;
     if res.get()?.get_found() {
@@ -70,13 +69,12 @@ pub(crate) async fn execute_transfer_reset(
 /// Execute the transfer cancel command
 pub(crate) async fn execute_transfer_cancel(
     control: &control_capnp::control::Client,
-    path: &str,
+    (arena, path): &(Arena, Path),
     output: &Output,
 ) -> Result<i32> {
-    let (arena, path) = parse_arena_path(path)?;
     let transfer = client::get_transfer(control).await?;
     let mut request = transfer.cancel_job_request();
-    request.get().set_arena(arena);
+    request.get().set_arena(arena.as_str());
     request.get().set_path(path.as_str());
     let res = request.send().promise.await?;
     if res.get()?.get_found() {
@@ -110,22 +108,6 @@ pub(crate) async fn execute_transfer_list(
     }
 
     Ok(0)
-}
-
-/// Parse a transfer job path in the format `"[{arena}]/{path}"`.
-fn parse_arena_path(input: &str) -> Result<(&str, Path)> {
-    let Some(rest) = input.strip_prefix('[') else {
-        anyhow::bail!("Invalid path '{input}': expected format '[arena]/path'");
-    };
-    let Some((arena, path)) = rest.split_once("]/") else {
-        anyhow::bail!("Invalid path '{input}': expected format '[arena]/path'");
-    };
-    if arena.is_empty() || arena.contains(['[', ']', '/']) || path.is_empty() {
-        anyhow::bail!("Invalid path '{input}': expected format '[arena]/path'");
-    }
-    let path = Path::parse(path).map_err(|e| anyhow::anyhow!("Invalid path '{input}': {e}"))?;
-
-    Ok((arena, path))
 }
 #[cfg(test)]
 mod tests {
@@ -218,50 +200,6 @@ mod tests {
         (client, calls)
     }
 
-    #[test]
-    fn parse_arena_path_valid() -> anyhow::Result<()> {
-        assert_eq!(
-            parse_arena_path("[myarena]/foo")?,
-            ("myarena", Path::parse("foo")?)
-        );
-        assert_eq!(
-            parse_arena_path("[myarena]/dir/sub/file.txt")?,
-            ("myarena", Path::parse("dir/sub/file.txt")?)
-        );
-        assert_eq!(
-            parse_arena_path("[my-arena_1]/dir [1]/file.bin")?,
-            ("my-arena_1", Path::parse("dir [1]/file.bin")?)
-        );
-
-        Ok(())
-    }
-
-    #[test]
-    fn parse_arena_path_invalid() -> anyhow::Result<()> {
-        for invalid in [
-            "",
-            "myarena/foo",
-            "[myarena]",
-            "[myarena]foo",
-            "[]/foo",
-            "[myarena]/",
-            "[[myarena]]/foo",
-            "[my/arena]/foo",
-            "[myarena]//foo",
-            "[myarena]/foo/../bar",
-            "[myarena]/foo/./bar",
-            "[myarena]/foo/",
-            "[myarena]/.",
-        ] {
-            assert!(
-                parse_arena_path(invalid).is_err(),
-                "expected '{invalid}' to be rejected"
-            );
-        }
-
-        Ok(())
-    }
-
     #[tokio::test]
     async fn execute_transfer_reset_found() -> anyhow::Result<()> {
         let local = LocalSet::new();
@@ -269,9 +207,9 @@ mod tests {
             .run_until(async {
                 let fixture = OutputFixture::setup(OutputMode::Normal)?;
                 let (control, calls) = fake_control(true);
+                let path = (Arena::from("myarena"), Path::parse("dir/foo")?);
 
-                let status =
-                    execute_transfer_reset(&control, "[myarena]/dir/foo", &fixture.output).await?;
+                let status = execute_transfer_reset(&control, &path, &fixture.output).await?;
 
                 assert_eq!(status, 0);
                 assert_eq!(
@@ -299,9 +237,9 @@ mod tests {
             .run_until(async {
                 let fixture = OutputFixture::setup(OutputMode::Normal)?;
                 let (control, calls) = fake_control(false);
+                let path = (Arena::from("myarena"), Path::parse("dir/foo")?);
 
-                let status =
-                    execute_transfer_reset(&control, "[myarena]/dir/foo", &fixture.output).await?;
+                let status = execute_transfer_reset(&control, &path, &fixture.output).await?;
 
                 assert_eq!(status, 1);
                 assert_eq!(
@@ -323,34 +261,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn execute_transfer_reset_invalid_path() -> anyhow::Result<()> {
-        let local = LocalSet::new();
-        local
-            .run_until(async {
-                let fixture = OutputFixture::setup(OutputMode::Normal)?;
-                let (control, calls) = fake_control(true);
-
-                let result =
-                    execute_transfer_reset(&control, "myarena/dir/foo", &fixture.output).await;
-
-                assert!(result.is_err());
-                assert!(calls.borrow().is_empty());
-
-                Ok::<(), anyhow::Error>(())
-            })
-            .await
-    }
-
-    #[tokio::test]
     async fn execute_transfer_cancel_found() -> anyhow::Result<()> {
         let local = LocalSet::new();
         local
             .run_until(async {
                 let fixture = OutputFixture::setup(OutputMode::Normal)?;
                 let (control, calls) = fake_control(true);
+                let path = (Arena::from("myarena"), Path::parse("dir/foo")?);
 
-                let status =
-                    execute_transfer_cancel(&control, "[myarena]/dir/foo", &fixture.output).await?;
+                let status = execute_transfer_cancel(&control, &path, &fixture.output).await?;
 
                 assert_eq!(status, 0);
                 assert_eq!(
@@ -378,9 +297,9 @@ mod tests {
             .run_until(async {
                 let fixture = OutputFixture::setup(OutputMode::Normal)?;
                 let (control, calls) = fake_control(false);
+                let path = (Arena::from("myarena"), Path::parse("dir/foo")?);
 
-                let status =
-                    execute_transfer_cancel(&control, "[myarena]/dir/foo", &fixture.output).await?;
+                let status = execute_transfer_cancel(&control, &path, &fixture.output).await?;
 
                 assert_eq!(status, 1);
                 assert_eq!(
@@ -395,25 +314,6 @@ mod tests {
                     forced_style("ERROR").red().bold()
                 ))?;
                 assert_eq!(fixture.expected(), fixture.actual());
-
-                Ok::<(), anyhow::Error>(())
-            })
-            .await
-    }
-
-    #[tokio::test]
-    async fn execute_transfer_cancel_invalid_path() -> anyhow::Result<()> {
-        let local = LocalSet::new();
-        local
-            .run_until(async {
-                let fixture = OutputFixture::setup(OutputMode::Normal)?;
-                let (control, calls) = fake_control(true);
-
-                let result =
-                    execute_transfer_cancel(&control, "myarena/dir/foo", &fixture.output).await;
-
-                assert!(result.is_err());
-                assert!(calls.borrow().is_empty());
 
                 Ok::<(), anyhow::Error>(())
             })

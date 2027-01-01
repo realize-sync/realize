@@ -668,12 +668,12 @@ async fn transfer_reset_and_cancel() -> anyhow::Result<()> {
                 "unexpected stderr: {stderr:?}"
             );
 
-            // Invalid path format fails with exit code 1.
+            // Invalid path format fails with exit code 2 (CLI argument parse error).
             let output = fixture
                 .control_command(&["transfer", "reset", "myarena/dir/file1.txt"])?
                 .output()
                 .await?;
-            assert_eq!(output.status.code(), Some(1));
+            assert_eq!(output.status.code(), Some(2));
             let stderr = String::from_utf8(output.stderr)?;
             assert!(
                 stderr.contains("Invalid path"),
