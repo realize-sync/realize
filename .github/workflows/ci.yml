@@ -30,13 +30,10 @@ jobs:
     - name: Configure fuse
       run: "sudo sh -c \"echo user_allow_other >/etc/fuse.conf\""
     - uses: actions/checkout@v4
-    - uses: taiki-e/install-action@nextest
     - name: Build
       run: "cargo build"
     - name: Run tests
-      run: "RUST_LOG=realize_=debug,fuser=debug cargo nextest run --profile ci"
-    - name: Run doctests
-      run: "cargo test --doc"
+      run: "RUST_LOG=realize_=debug,fuser=debug cargo test"
 
   on-macos:
     runs-on: macos-15
@@ -46,10 +43,7 @@ jobs:
     - name: Configure FUSE-t
       run: "cat /usr/local/lib/pkgconfig/fuse-t.pc | sed -e 's/Name: fuse-t/Name:fuse/' -e 's/Version:.*/Version: 2.6.0/' | sudo tee /usr/local/lib/pkgconfig/fuse.pc"
     - uses: actions/checkout@v4
-    - uses: taiki-e/install-action@nextest
     - name: Build
       run: "cargo build"
     - name: Run tests
-      run: "RUST_LOG=realize_=debug cargo nextest run --profile ci"
-    - name: Run doctests
-      run: "cargo test --doc"
+      run: "RUST_LOG=realize_=debug cargo test"
