@@ -1,3 +1,5 @@
+use crate::output::Output;
+use crate::transfer::TransferJobStatus;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use output::OutputMode;
@@ -5,15 +7,13 @@ use realize_core::{rpc::control::client, utils::logging};
 use std::path::PathBuf;
 use tokio::task::LocalSet;
 
-use crate::{output::Output, transfer_cmd::TransferJobStatus};
-
 mod arena_cmd;
 mod attr_cmd;
 mod output;
 mod peer_cmd;
 #[cfg(test)]
 mod testing;
-mod transfer_cmd;
+mod transfer;
 
 /// Command-line tool for controlling a running instance of realize-daemon
 #[derive(Parser, Debug)]
@@ -240,16 +240,16 @@ async fn execute(cli: Cli, output: &Output) -> anyhow::Result<i32> {
             match cli.command {
                 Commands::Transfer { command } => match command {
                     TransferCommands::Start => {
-                        transfer_cmd::execute_transfer_start(&control, output).await
+                        transfer::cmd::execute_transfer_start(&control, output).await
                     }
                     TransferCommands::Stop => {
-                        transfer_cmd::execute_transfer_stop(&control, output).await
+                        transfer::cmd::execute_transfer_stop(&control, output).await
                     }
                     TransferCommands::IsRunning => {
-                        transfer_cmd::execute_transfer_is_running(&control, output).await
+                        transfer::cmd::execute_transfer_is_running(&control, output).await
                     }
                     TransferCommands::List { filter } => {
-                        transfer_cmd::execute_transfer_list(
+                        transfer::cmd::execute_transfer_list(
                             &control,
                             &filter.into_iter().collect(),
                             output,
@@ -257,10 +257,10 @@ async fn execute(cli: Cli, output: &Output) -> anyhow::Result<i32> {
                         .await
                     }
                     TransferCommands::Reset { path } => {
-                        transfer_cmd::execute_transfer_reset(&control, &path, output).await
+                        transfer::cmd::execute_transfer_reset(&control, &path, output).await
                     }
                     TransferCommands::Cancel { path } => {
-                        transfer_cmd::execute_transfer_cancel(&control, &path, output).await
+                        transfer::cmd::execute_transfer_cancel(&control, &path, output).await
                     }
                 },
 
