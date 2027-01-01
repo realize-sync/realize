@@ -419,7 +419,7 @@ mod tests {
         let local = LocalSet::new();
         local
             .run_until(async {
-                let fixture = OutputFixture::setup(OutputMode::Plain)?;
+                let fixture = OutputFixture::setup(OutputMode::Normal)?;
                 let (control, calls) = fake_control(true);
 
                 let status =
@@ -449,7 +449,7 @@ mod tests {
         let local = LocalSet::new();
         local
             .run_until(async {
-                let fixture = OutputFixture::setup(OutputMode::Plain)?;
+                let fixture = OutputFixture::setup(OutputMode::Normal)?;
                 let (control, calls) = fake_control(false);
 
                 let status =
@@ -479,7 +479,7 @@ mod tests {
         let local = LocalSet::new();
         local
             .run_until(async {
-                let fixture = OutputFixture::setup(OutputMode::Plain)?;
+                let fixture = OutputFixture::setup(OutputMode::Normal)?;
                 let (control, calls) = fake_control(true);
 
                 let result =
@@ -498,7 +498,7 @@ mod tests {
         let local = LocalSet::new();
         local
             .run_until(async {
-                let fixture = OutputFixture::setup(OutputMode::Plain)?;
+                let fixture = OutputFixture::setup(OutputMode::Normal)?;
                 let (control, calls) = fake_control(true);
 
                 let status =
@@ -528,7 +528,7 @@ mod tests {
         let local = LocalSet::new();
         local
             .run_until(async {
-                let fixture = OutputFixture::setup(OutputMode::Plain)?;
+                let fixture = OutputFixture::setup(OutputMode::Normal)?;
                 let (control, calls) = fake_control(false);
 
                 let status =
@@ -558,7 +558,7 @@ mod tests {
         let local = LocalSet::new();
         local
             .run_until(async {
-                let fixture = OutputFixture::setup(OutputMode::Plain)?;
+                let fixture = OutputFixture::setup(OutputMode::Normal)?;
                 let (control, calls) = fake_control(true);
 
                 let result =

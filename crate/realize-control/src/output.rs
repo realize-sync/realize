@@ -12,17 +12,7 @@ pub(crate) enum OutputMode {
     Quiet,
 
     /// Print success to stdout and errors and warnings to stderr.
-    Plain,
-
-    /// Display and update progress on stdout, and error messages and warnings to stderr.
-    ///
-    /// Falls back to `Plain` if stdout is not a terminal.
-    Progress,
-
-    /// Disable progress and printing of errors, just log.
-    ///
-    /// Set RUST_LOG to configure what gets included.
-    Log,
+    Normal,
 }
 
 #[derive(Clone)]
@@ -46,12 +36,11 @@ impl Output {
     pub(crate) fn default(mode: OutputMode) -> Output {
         match mode {
             OutputMode::Quiet => Output::new(mode, None, Some(Arc::new(Term::stderr()))),
-            OutputMode::Plain | OutputMode::Progress => Output::new(
+            OutputMode::Normal => Output::new(
                 mode,
                 Some(Arc::new(Term::stdout())),
                 Some(Arc::new(Term::stderr())),
             ),
-            OutputMode::Log => Output::new(mode, None, None),
         }
     }
 
@@ -90,7 +79,6 @@ impl Output {
     pub(crate) fn print_warning<T: AsRef<str>, U: AsRef<str>>(&self, tag: T, msg: U) {
         let tag = tag.as_ref();
         let msg = msg.as_ref();
-        log::warn!("{tag} {msg}");
         if let Some(term) = &self.stderr {
             let tag = self.for_stderr(tag).warn();
             let _ = term.write_line(&format!("{tag} {msg}"));
@@ -101,7 +89,6 @@ impl Output {
     pub(crate) fn print_progress<T: AsRef<str>, U: AsRef<str>>(&self, tag: T, msg: U) {
         let tag = tag.as_ref();
         let msg = msg.as_ref();
-        log::warn!("{tag} {msg}");
         if let Some(term) = &self.stdout {
             let tag = self.for_stdout(tag).progress();
             let _ = term.write_line(&format!("{tag} {msg}"));
@@ -111,7 +98,6 @@ impl Output {
     /// Print an error message to stderr, with standard format.
     pub(crate) fn print_error<T: AsRef<str>>(&self, msg: T) {
         let msg = msg.as_ref();
-        log::error!("{msg}");
         if let Some(term) = &self.stderr {
             let tag = self.for_stderr("ERROR").error();
             let _ = term.write_line(&format!("{tag} {msg}"));
@@ -122,7 +108,6 @@ impl Output {
     pub(crate) fn print_success<T: AsRef<str>, U: AsRef<str>>(&self, tag: T, msg: U) {
         let tag = tag.as_ref();
         let msg = msg.as_ref();
-        log::info!("{tag} {msg}");
         if let Some(term) = &self.stdout {
             let tag = self.for_stdout(tag).success();
             let _ = term.write_line(&format!("{tag} {msg}"));
@@ -132,7 +117,6 @@ impl Output {
     /// Print an info message to stdout, with standard format.
     pub(crate) fn print_info<T: AsRef<str>>(&self, msg: T) {
         let msg = msg.as_ref();
-        log::info!("{msg}");
         if let Some(term) = &self.stdout {
             let _ = term.write_line(msg);
         }
@@ -177,7 +161,7 @@ impl<T: AsRef<str>> StyledObjectExt<T> for StyledObject<T> {
 /// Build a progress bar style.
 ///
 /// Formatting is compatible with success/warning/error messages
-/// displayed when output mode is [OutputMode::Progress].
+/// displayed when output mode is [OutputMode::Normal].
 pub(crate) fn progress_style(msg: MessageType, with_bytes: bool) -> ProgressStyle {
     ProgressStyle::with_template(match (msg, with_bytes) {
         (MessageType::PROGRESS, false) => "{prefix:>12.cyan.bold} {wide_msg}",
@@ -217,34 +201,16 @@ mod tests {
 
     #[test]
     fn default_plain() -> anyhow::Result<()> {
-        let output = Output::default(OutputMode::Plain);
+        let output = Output::default(OutputMode::Normal);
         assert!(output.stdout.is_some());
         assert!(output.stderr.is_some());
-
-        Ok(())
-    }
-
-    #[test]
-    fn default_progress() -> anyhow::Result<()> {
-        let output = Output::default(OutputMode::Progress);
-        assert!(output.stdout.is_some());
-        assert!(output.stderr.is_some());
-
-        Ok(())
-    }
-
-    #[test]
-    fn default_log() -> anyhow::Result<()> {
-        let output = Output::default(OutputMode::Log);
-        assert!(output.stdout.is_none());
-        assert!(output.stderr.is_none());
 
         Ok(())
     }
 
     #[test]
     fn print_success() -> anyhow::Result<()> {
-        let fixture = OutputFixture::setup(OutputMode::Progress)?;
+        let fixture = OutputFixture::setup(OutputMode::Normal)?;
         fixture.output.print_success("OK", "This is a test");
 
         fixture.expected.write_line(&format!(
@@ -258,7 +224,7 @@ mod tests {
 
     #[test]
     fn print_success_no_style() -> anyhow::Result<()> {
-        let mut fixture = OutputFixture::setup(OutputMode::Progress)?;
+        let mut fixture = OutputFixture::setup(OutputMode::Normal)?;
         fixture.output.set_stdout_style(false);
         fixture.output.print_success("OK", "This is a test");
 
@@ -270,7 +236,7 @@ mod tests {
 
     #[test]
     fn print_warning() -> anyhow::Result<()> {
-        let fixture = OutputFixture::setup(OutputMode::Progress)?;
+        let fixture = OutputFixture::setup(OutputMode::Normal)?;
         fixture.output.print_warning("WARN", "This is a test");
 
         fixture.expected.write_line(&format!(
@@ -284,7 +250,7 @@ mod tests {
 
     #[test]
     fn print_warning_no_style() -> anyhow::Result<()> {
-        let mut fixture = OutputFixture::setup(OutputMode::Progress)?;
+        let mut fixture = OutputFixture::setup(OutputMode::Normal)?;
         fixture.output.set_stderr_style(false);
         fixture.output.print_warning("WARN", "This is a test");
 
@@ -296,7 +262,7 @@ mod tests {
 
     #[test]
     fn print_progress() -> anyhow::Result<()> {
-        let fixture = OutputFixture::setup(OutputMode::Progress)?;
+        let fixture = OutputFixture::setup(OutputMode::Normal)?;
         fixture.output.print_progress("Download", "This is a test");
 
         fixture.expected.write_line(&format!(
@@ -310,7 +276,7 @@ mod tests {
 
     #[test]
     fn print_progress_no_style() -> anyhow::Result<()> {
-        let mut fixture = OutputFixture::setup(OutputMode::Progress)?;
+        let mut fixture = OutputFixture::setup(OutputMode::Normal)?;
         fixture.output.set_stdout_style(false);
         fixture.output.print_success("Download", "This is a test");
 
@@ -322,7 +288,7 @@ mod tests {
 
     #[test]
     fn print_error() -> anyhow::Result<()> {
-        let fixture = OutputFixture::setup(OutputMode::Progress)?;
+        let fixture = OutputFixture::setup(OutputMode::Normal)?;
         fixture.output.print_error("This is a test");
 
         fixture.expected.write_line(&format!(
@@ -336,7 +302,7 @@ mod tests {
 
     #[test]
     fn print_error_no_style() -> anyhow::Result<()> {
-        let mut fixture = OutputFixture::setup(OutputMode::Progress)?;
+        let mut fixture = OutputFixture::setup(OutputMode::Normal)?;
         fixture.output.set_stderr_style(false);
         fixture.output.print_error("This is a test");
 

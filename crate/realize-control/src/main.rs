@@ -1,6 +1,5 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use console::Term;
 use output::OutputMode;
 use realize_core::{rpc::control::client, utils::logging};
 use std::path::PathBuf;
@@ -24,12 +23,18 @@ struct Cli {
     #[arg(short, long, value_name = "SOCKET")]
     socket: Option<PathBuf>,
 
-    /// Output mode.
+    /// Verbose output.
     ///
-    /// Logging can be further configured by setting the env var
-    /// RUST_LOG. For a systemd-friendly output format, set the env
-    /// var RUST_LOG_FORMAT=SYSTEMD
-    #[arg(long, value_enum, default_value = "progress", verbatim_doc_comment)]
+    /// Setting this argument enables log output. Logging can be
+    /// further configured by setting the env var RUST_LOG.
+    ///
+    /// For a systemd-friendly output format, set the env var
+    /// RUST_LOG_FORMAT=SYSTEMD
+    #[arg(short, long)]
+    verbose: bool,
+
+    /// Output mode.
+    #[arg(short, long, value_enum, default_value = "normal")]
     output: OutputMode,
 
     #[command(subcommand)]
@@ -203,14 +208,11 @@ fn resolve_socket_path(socket_arg: Option<PathBuf>) -> Result<PathBuf> {
 
 #[tokio::main]
 async fn main() {
-    let mut cli = Cli::parse();
-    if cli.output == OutputMode::Log {
+    let cli = Cli::parse();
+    if cli.verbose {
         logging::init_with_info_modules(vec!["realize"]);
     } else {
         logging::init(log::LevelFilter::Off);
-    }
-    if cli.output == OutputMode::Progress && !Term::stdout().is_term() {
-        cli.output = OutputMode::Plain;
     }
     let output = Output::default(cli.output);
     let status = match execute(cli, &output).await {
