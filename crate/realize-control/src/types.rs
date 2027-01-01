@@ -6,6 +6,7 @@ pub(crate) struct ArenaPath {
     pub(crate) arena: Arena,
     pub(crate) path: Path,
 }
+
 impl ArenaPath {
     pub(crate) fn new(arena: Arena, path: Path) -> Self {
         Self { arena, path }
@@ -25,6 +26,12 @@ impl ArenaPath {
         let path = Path::parse(path).map_err(|e| anyhow::anyhow!("Invalid path '{input}': {e}"))?;
 
         Ok(ArenaPath::new(Arena::from(arena), path))
+    }
+}
+
+impl std::fmt::Display for ArenaPath {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "[{}]/{}", self.arena, self.path)
     }
 }
 

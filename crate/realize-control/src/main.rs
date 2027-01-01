@@ -3,6 +3,7 @@ use crate::transfer::TransferJobStatus;
 use crate::types::ArenaPath;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
+use indicatif::ProgressDrawTarget;
 use output::OutputMode;
 use realize_core::rpc::control::client;
 use realize_core::utils::logging;
@@ -86,6 +87,8 @@ enum TransferCommands {
         #[arg(long, value_enum, value_delimiter = ',')]
         filter: Vec<TransferJobStatus>,
     },
+    /// Display active transfers
+    Watch,
     /// Reset a transfer job so it is aborted and rescheduled
     Reset {
         /// Transfer job path in the format "[{arena}]/{path}"
@@ -258,6 +261,13 @@ async fn execute(cli: Cli, output: &Output) -> anyhow::Result<i32> {
                             &control,
                             &filter.into_iter().collect(),
                             output,
+                        )
+                        .await
+                    }
+                    TransferCommands::Watch => {
+                        transfer::cmd::execute_transfer_watch(
+                            &control,
+                            ProgressDrawTarget::stdout(),
                         )
                         .await
                     }

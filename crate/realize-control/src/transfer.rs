@@ -1,28 +1,42 @@
+#![allow(refining_impl_trait)] // for capnp-rpc
+
 use crate::output::{Output, StyledObjectExt};
 use anyhow::Result;
+use capnp::capability::Promise;
 use console::StyledObject;
 use core::fmt;
-use indicatif::{HumanBytes, HumanDuration};
-use realize_core::rpc::control::control_capnp::{self, TransferState};
+use indicatif::{
+    HumanBytes, HumanDuration, MultiProgress, ProgressBar, ProgressDrawTarget, ProgressStyle,
+};
+use realize_core::rpc::control::control_capnp::job_status;
+use realize_core::rpc::control::control_capnp::transfer;
+use realize_core::rpc::control::control_capnp::transfer_notification;
+use realize_core::rpc::control::control_capnp::{self, JobAction, TransferState};
 use realize_types::{Arena, UnixTime};
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::rc::Rc;
 use std::time::Duration;
+use tokio::sync::watch;
 
 pub(crate) mod cmd;
 
-/// Internal representation of a transfer job.
-///
-/// This is meant primarily for being displayed.
-#[derive(Debug, Eq, PartialEq, Clone)]
-struct TransferJob {
-    arena: Arena,
-    path: String,
-    status: TransferJobStatus,
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Hash, Ord, PartialOrd)]
+struct PathId(u64);
 
-    /// Whether this job will be retried.
-    retry: TransferRetry,
+impl std::fmt::Display for PathId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
 
-    /// (available, total) bytes, if known
-    availability: Availability,
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Hash, Ord, PartialOrd)]
+struct JobId(u64);
+
+impl std::fmt::Display for JobId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
 }
 
 #[derive(Debug, Eq, PartialEq, Clone, Copy, Hash, clap::ValueEnum)]
@@ -34,13 +48,44 @@ pub(crate) enum TransferJobStatus {
 }
 
 impl TransferJobStatus {
-    fn format(&self, output: &Output) -> StyledObject<&str> {
+    fn as_str(&self) -> &'static str {
         match self {
-            TransferJobStatus::Pending => output.for_stdout("Pending").progress(),
-            TransferJobStatus::Cancelled => output.for_stdout("Cancelled").error(),
-            TransferJobStatus::Failed => output.for_stdout("Failed").warn(),
-            TransferJobStatus::Download => output.for_stdout("Download").progress(),
+            TransferJobStatus::Pending => "Pending",
+            TransferJobStatus::Cancelled => "Cancelled",
+            TransferJobStatus::Failed => "Failed",
+            TransferJobStatus::Download => "Download",
         }
+    }
+
+    fn format(&self, output: &Output) -> StyledObject<&str> {
+        let styled = output.for_stdout(self.as_str());
+        match self {
+            TransferJobStatus::Pending => styled.progress(),
+            TransferJobStatus::Cancelled => styled.error(),
+            TransferJobStatus::Failed => styled.warn(),
+            TransferJobStatus::Download => styled.progress(),
+        }
+    }
+
+    fn bar_style(&self, with_bytes: bool) -> ProgressStyle {
+        ProgressStyle::with_template(match (self, with_bytes) {
+            (TransferJobStatus::Pending | TransferJobStatus::Download, false) => {
+                "{prefix:>12.cyan.bold} {wide_msg}"
+            }
+            (TransferJobStatus::Failed, false) => "{prefix:>12.yellow.bold} {wide_msg}",
+            (TransferJobStatus::Cancelled, false) => "{prefix:>12.red.bold} {wide_msg}",
+            (TransferJobStatus::Pending | TransferJobStatus::Download, true) => {
+                "{prefix:>12.cyan.bold} {percent:>3}% ({bytes}/{total_bytes}) {wide_msg}"
+            }
+            (TransferJobStatus::Failed, true) => {
+                "{prefix:>12.yellow.bold} {percent:>3}% ({bytes}/{total_bytes}) {wide_msg}"
+            }
+            (TransferJobStatus::Cancelled, true) => {
+                "{prefix:>12.red.bold} {percent:>3}% ({bytes}/{total_bytes}) {wide_msg}"
+            }
+        })
+        .unwrap()
+        .progress_chars("=> ")
     }
 }
 
@@ -94,11 +139,40 @@ impl fmt::Display for Availability {
     }
 }
 
+fn action_name(action: JobAction) -> &'static str {
+    match action {
+        JobAction::Download => "Download",
+        JobAction::Verify => "Verify",
+        JobAction::Repair => "Repair",
+    }
+}
+
+/// Internal representation of a transfer job.
+///
+/// This is meant primarily for being displayed.
+#[derive(Debug, Eq, PartialEq, Clone)]
+struct TransferJob {
+    arena: Arena,
+    pathid: PathId,
+    jobid: JobId,
+    path: String,
+    status: TransferJobStatus,
+    action: Option<JobAction>,
+
+    /// Whether this job will be retried.
+    retry: TransferRetry,
+
+    /// (available, total) bytes, if known
+    availability: Availability,
+}
+
 impl TransferJob {
     /// Parse a job from a capnp message
-    fn parse(job: control_capnp::job_info::Reader<'_>) -> Result<Self> {
+    fn parse(job: control_capnp::job_info::Reader<'_>) -> Result<Self, capnp::Error> {
         let arena = Arena::from(job.get_arena()?.to_str()?);
         let path = job.get_job()?.get_path()?.to_str()?.to_string();
+        let jobid = JobId(job.get_id());
+        let pathid = PathId(job.get_pathid());
         let status = match job.get_state()? {
             TransferState::Idle | TransferState::Pending => {
                 if job.get_failure_count() == 0 {
@@ -136,8 +210,11 @@ impl TransferJob {
 
         Ok(Self {
             arena,
+            jobid,
+            pathid,
             path,
             status,
+            action: None,
             retry,
             availability,
         })
@@ -153,5 +230,346 @@ impl TransferJob {
             self.retry,
             self.availability,
         )
+    }
+
+    /// Create a progress bar for the job and add it to `multi`.
+    fn create_bar(&self, multi: &MultiProgress) -> ProgressBar {
+        let bar = ProgressBar::with_draw_target(None, ProgressDrawTarget::hidden());
+        bar.set_message(format!("[{}]/{}", self.arena, self.path));
+        let mut bar = multi.add(bar);
+        self.update_bar(&mut bar);
+
+        bar
+    }
+
+    /// Update the job's progress bar.
+    fn update_bar(&self, bar: &mut ProgressBar) {
+        if let Availability::Bytes { available, total } = &self.availability {
+            bar.set_style(self.status.bar_style(true));
+            bar.set_length(*total);
+            bar.set_position(*available);
+        } else {
+            bar.set_style(self.status.bar_style(false));
+            bar.unset_length();
+        }
+        if self.status == TransferJobStatus::Download
+            && let Some(action) = self.action
+        {
+            bar.set_prefix(action_name(action));
+        } else {
+            bar.set_prefix(self.status.as_str());
+        }
+    }
+}
+
+/// Available transfer jobs.
+struct TransferJobs {
+    jobs: BTreeMap<(Arena, PathId), TransferJob>,
+}
+
+impl TransferJobs {
+    /// Parse a capnp list of jobs into a TransferJob.
+    fn parse(
+        list: capnp::struct_list::Reader<'_, control_capnp::job_info::Owned>,
+    ) -> Result<Self, capnp::Error> {
+        let mut jobs = BTreeMap::new();
+        for i in 0..list.len() {
+            let job = TransferJob::parse(list.get(i))?;
+            jobs.insert((job.arena, job.pathid), job);
+        }
+
+        Ok(TransferJobs { jobs })
+    }
+
+    fn is_empty(&self) -> bool {
+        self.jobs.is_empty()
+    }
+
+    fn contains_key(&self, key: &(Arena, PathId)) -> bool {
+        self.jobs.contains_key(key)
+    }
+
+    /// Return all jobs, grouped by arena.
+    fn iter(&self) -> impl Iterator<Item = &TransferJob> {
+        self.jobs.values()
+    }
+
+    /// Remove a job.
+    ///
+    /// Returns true if a matching job was actually found and removed
+    fn remove(&mut self, arena: Arena, pathid: PathId, jobid: JobId) -> bool {
+        let key = (arena, pathid);
+        if let Some(job) = self.jobs.get(&key)
+            && job.jobid == jobid
+        {
+            self.jobs.remove(&key);
+
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Get a [TransferJob] instance.
+    ///
+    /// Returns None if there is a job for `pathid` but its `jobid`
+    /// doesn't match.
+    fn get_mut(&mut self, arena: Arena, pathid: PathId, jobid: JobId) -> Option<&mut TransferJob> {
+        let key = (arena, pathid);
+        if let Some(existing) = self.jobs.get(&key)
+            && existing.jobid == jobid
+        {
+            self.jobs.get_mut(&key)
+        } else {
+            None
+        }
+    }
+
+    /// Add a job, but don't replace the current instance, if it matches..
+    ///
+    /// Return a reference to the [TransferJob] instance.
+    fn add(&mut self, job: TransferJob) -> Option<&mut TransferJob> {
+        let key = (job.arena, job.pathid);
+        let keep = self.jobs.get(&key).is_some_and(|e| e.jobid == job.jobid);
+        if !keep {
+            self.jobs.insert(key.clone(), job);
+        }
+
+        self.jobs.get_mut(&key)
+    }
+
+    /// Add a job. Replace any existing job, even if it matches.
+    ///
+    /// Return a reference to the [TransferJob] instance.
+    fn replace(&mut self, job: TransferJob) -> Option<&mut TransferJob> {
+        let key = (job.arena, job.pathid);
+        self.jobs.insert(key.clone(), job);
+
+        self.jobs.get_mut(&key)
+    }
+}
+
+// Fetch a specific job from `client`.
+//
+// The JobId must match.
+async fn fetch_matching_job(
+    client: &transfer::Client,
+    arena: Arena,
+    pathid: PathId,
+    jobid: JobId,
+) -> Result<Option<TransferJob>, capnp::Error> {
+    let mut req = client.get_job_request();
+    req.get().set_arena(arena.as_str());
+    req.get().set_pathid(pathid.0);
+    let res = req.send().promise.await?;
+    let res = res.get()?;
+    if res.has_job() {
+        let job = res.get_job()?;
+        if job.get_id() == jobid.0 {
+            return Ok(Some(TransferJob::parse(res.get_job()?)?));
+        }
+    }
+
+    Ok(None)
+}
+
+// Fetch a job for a patchfrom `client`.
+async fn fetch_job(
+    client: &transfer::Client,
+    arena: Arena,
+    pathid: PathId,
+) -> Result<Option<TransferJob>, capnp::Error> {
+    let mut req = client.get_job_request();
+    req.get().set_arena(arena.as_str());
+    req.get().set_pathid(pathid.0);
+    let res = req.send().promise.await?;
+    let res = res.get()?;
+    if res.has_job() {
+        return Ok(Some(TransferJob::parse(res.get_job()?)?));
+    }
+
+    Ok(None)
+}
+
+/// TransferServer::subscribe and use it to keep the [TransferJobs] up-to-date.
+///
+/// Returns a watcher that is updated whenever the [TransferJob]
+/// instance is updated.
+async fn subscribe(
+    client: &transfer::Client,
+    jobs: &Rc<RefCell<TransferJobs>>,
+) -> anyhow::Result<watch::Receiver<()>> {
+    let (tx, rx) = watch::channel(());
+    let mut req = client.subscribe_request();
+    req.get().set_subscriber(
+        TransferJobsUpdater {
+            client: client.clone(),
+            jobs: Rc::clone(jobs),
+            tx,
+        }
+        .as_client(),
+    );
+    req.send().promise.await?;
+
+    Ok(rx)
+}
+
+/// A capnp TransferSubscriber that updates a [TransferJobs] instance.
+struct TransferJobsUpdater {
+    jobs: Rc<RefCell<TransferJobs>>,
+    client: transfer::Client,
+    tx: watch::Sender<()>,
+}
+
+impl TransferJobsUpdater {
+    fn as_client(self) -> transfer::subscriber::Client {
+        capnp_rpc::new_client(self)
+    }
+
+    /// Let watchers know that the job list has changed.
+    fn notify_watchers(&self) {
+        log::trace!("TransferSubscriber notify_watchers");
+        let _ = self.tx.send(());
+    }
+
+    async fn modify_job(
+        &self,
+        arena: Arena,
+        pathid: PathId,
+        jobid: JobId,
+        modify_fn: impl FnOnce(&mut TransferJob),
+    ) -> Result<(), capnp::Error> {
+        {
+            let mut jobs_mut = self.jobs.borrow_mut();
+            if let Some(job_mut) = jobs_mut.get_mut(arena, pathid, jobid) {
+                modify_fn(job_mut);
+                return Ok(());
+            }
+        }
+
+        if let Some(fetched) = fetch_matching_job(&self.client, arena, pathid, jobid).await? {
+            let mut jobs_mut = self.jobs.borrow_mut();
+            if let Some(job_mut) = jobs_mut.add(fetched) {
+                modify_fn(job_mut);
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
+    async fn do_notify(
+        &self,
+        reader: transfer_notification::Reader<'_>,
+    ) -> std::result::Result<(), capnp::Error> {
+        use transfer_notification::Which;
+
+        let arena = Arena::from(reader.get_arena()?.to_str()?);
+        let pathid = PathId(reader.get_path_id());
+        let jobid = JobId(reader.get_job_id());
+
+        match reader.which()? {
+            Which::Pending(_) => {
+                log::trace!("TransferSubscriber RECV Pending {arena} {jobid}");
+                self.modify_job(arena, pathid, jobid, |job_mut| {
+                    job_mut.status = TransferJobStatus::Pending;
+                    job_mut.action = None;
+                    self.notify_watchers();
+                })
+                .await?;
+            }
+            Which::Start(_) => {
+                log::trace!("TransferSubscriber RECV Start {arena} {jobid}");
+                self.modify_job(arena, pathid, jobid, |job_mut| {
+                    job_mut.status = TransferJobStatus::Download;
+                    job_mut.action = None;
+                    self.notify_watchers();
+                })
+                .await?;
+            }
+            Which::Stop(stop) => {
+                log::trace!("TransferSubscriber RECV Stop {arena} {jobid}");
+                match stop?.get_status()?.which()? {
+                    job_status::Which::Done(_) => {
+                        // TODO: report it as downloaded?
+                        if self.jobs.borrow_mut().remove(arena, pathid, jobid) {
+                            self.notify_watchers();
+                        }
+                    }
+                    _ => {
+                        // Reload to get failure_count and retry. The
+                        // job may be gone or it may have been
+                        // replaced.
+                        if let Ok(Some(job)) = fetch_job(&self.client, arena, pathid).await {
+                            self.jobs.borrow_mut().replace(job);
+                            self.notify_watchers();
+                        } else if self.jobs.borrow_mut().remove(arena, pathid, jobid) {
+                            self.notify_watchers();
+                        }
+                    }
+                }
+            }
+            Which::Idle(_) => {
+                log::trace!("TransferSubscriber RECV Idle {arena} {jobid}");
+                if self.jobs.borrow_mut().remove(arena, pathid, jobid) {
+                    self.notify_watchers();
+                }
+            }
+            Which::UpdateByteCount(update) => {
+                let update = update?;
+                log::trace!("TransferSubscriber RECV UpdateByteCount {arena} {jobid}");
+                self.modify_job(arena, pathid, jobid, |job_mut| {
+                    job_mut.availability = Availability::Bytes {
+                        available: update.get_current_bytes(),
+                        total: update.get_total_bytes(),
+                    };
+                    self.notify_watchers();
+                })
+                .await?;
+            }
+            Which::UpdateAction(update) => {
+                let update = update?;
+                let action = update.get_action()?;
+                log::trace!("TransferSubscriber RECV UpdateAction {arena} {jobid}");
+                self.modify_job(arena, pathid, jobid, |job_mut| {
+                    if job_mut.status == TransferJobStatus::Download {
+                        job_mut.action = Some(action);
+                    }
+                    self.notify_watchers();
+                })
+                .await?;
+            }
+        };
+
+        Ok(())
+    }
+}
+
+impl transfer::subscriber::Server for TransferJobsUpdater {
+    fn reset(self: Rc<Self>, _: transfer::subscriber::ResetParams) -> Promise<(), capnp::Error> {
+        Promise::from_future(async move {
+            log::trace!("TransferSubscriber RECV RESET");
+
+            let res = self.client.all_jobs_request().send().promise.await?;
+            let mut jobs = TransferJobs::parse(res.get()?.get_jobs()?)?;
+            std::mem::swap(&mut jobs, &mut self.jobs.borrow_mut());
+            self.notify_watchers();
+
+            Ok(())
+        })
+    }
+
+    fn notify(
+        self: Rc<Self>,
+        params: transfer::subscriber::NotifyParams,
+    ) -> Promise<(), capnp::Error> {
+        Promise::from_future(async move {
+            let reader = params.get()?.get_notification()?;
+            if let Err(err) = self.do_notify(reader).await {
+                log::error!("TransferSubscriber::notify failed: {err:?}");
+                return Err(err);
+            }
+
+            Ok(())
+        })
     }
 }
