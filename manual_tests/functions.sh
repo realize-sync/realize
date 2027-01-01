@@ -22,7 +22,7 @@ function rebuild_all {
 }
 
 function up_all {
-    maybe_rebuild realized release && up a 7001 7003 && up b 8001 8003
+    maybe_rebuild realize-daemon release && up a 7001 7003 && up b 8001 8003
 }
 
 function down_all {
