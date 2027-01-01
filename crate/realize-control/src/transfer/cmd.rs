@@ -1,9 +1,9 @@
 use crate::output::{Output, OutputMode};
 use crate::transfer::{TransferJob, TransferJobStatus};
+use crate::types::ArenaPath;
 use anyhow::Result;
 use realize_core::rpc::control::client;
 use realize_core::rpc::control::control_capnp::{self};
-use realize_types::{Arena, Path};
 use std::collections::HashSet;
 
 /// Execute the transfer start command
@@ -49,13 +49,13 @@ pub(crate) async fn execute_transfer_is_running(
 /// Execute the transfer reset command
 pub(crate) async fn execute_transfer_reset(
     control: &control_capnp::control::Client,
-    (arena, path): &(Arena, Path),
+    path: &ArenaPath,
     output: &Output,
 ) -> Result<i32> {
     let transfer = client::get_transfer(control).await?;
     let mut request = transfer.reset_job_request();
-    request.get().set_arena(arena.as_str());
-    request.get().set_path(path.as_str());
+    request.get().set_arena(path.arena.as_str());
+    request.get().set_path(path.path.as_str());
     let res = request.send().promise.await?;
     if res.get()?.get_found() {
         output.print_success("OK", format!("Transfer job reset"));
@@ -69,13 +69,13 @@ pub(crate) async fn execute_transfer_reset(
 /// Execute the transfer cancel command
 pub(crate) async fn execute_transfer_cancel(
     control: &control_capnp::control::Client,
-    (arena, path): &(Arena, Path),
+    path: &ArenaPath,
     output: &Output,
 ) -> Result<i32> {
     let transfer = client::get_transfer(control).await?;
     let mut request = transfer.cancel_job_request();
-    request.get().set_arena(arena.as_str());
-    request.get().set_path(path.as_str());
+    request.get().set_arena(path.arena.as_str());
+    request.get().set_path(path.path.as_str());
     let res = request.send().promise.await?;
     if res.get()?.get_found() {
         output.print_success("OK", format!("Transfer job cancelled"));
@@ -116,6 +116,7 @@ mod tests {
     use capnp::capability::Promise;
     use indicatif::TermLike;
     use realize_core::rpc::control::control_capnp::{control, transfer};
+    use realize_types::{Arena, Path};
     use std::cell::RefCell;
     use std::rc::Rc;
     use tokio::task::LocalSet;
@@ -207,7 +208,7 @@ mod tests {
             .run_until(async {
                 let fixture = OutputFixture::setup(OutputMode::Normal)?;
                 let (control, calls) = fake_control(true);
-                let path = (Arena::from("myarena"), Path::parse("dir/foo")?);
+                let path = ArenaPath::new(Arena::from("myarena"), Path::parse("dir/foo")?);
 
                 let status = execute_transfer_reset(&control, &path, &fixture.output).await?;
 
@@ -237,7 +238,7 @@ mod tests {
             .run_until(async {
                 let fixture = OutputFixture::setup(OutputMode::Normal)?;
                 let (control, calls) = fake_control(false);
-                let path = (Arena::from("myarena"), Path::parse("dir/foo")?);
+                let path = ArenaPath::new(Arena::from("myarena"), Path::parse("dir/foo")?);
 
                 let status = execute_transfer_reset(&control, &path, &fixture.output).await?;
 
@@ -267,7 +268,7 @@ mod tests {
             .run_until(async {
                 let fixture = OutputFixture::setup(OutputMode::Normal)?;
                 let (control, calls) = fake_control(true);
-                let path = (Arena::from("myarena"), Path::parse("dir/foo")?);
+                let path = ArenaPath::new(Arena::from("myarena"), Path::parse("dir/foo")?);
 
                 let status = execute_transfer_cancel(&control, &path, &fixture.output).await?;
 
@@ -297,7 +298,7 @@ mod tests {
             .run_until(async {
                 let fixture = OutputFixture::setup(OutputMode::Normal)?;
                 let (control, calls) = fake_control(false);
-                let path = (Arena::from("myarena"), Path::parse("dir/foo")?);
+                let path = ArenaPath::new(Arena::from("myarena"), Path::parse("dir/foo")?);
 
                 let status = execute_transfer_cancel(&control, &path, &fixture.output).await?;
 

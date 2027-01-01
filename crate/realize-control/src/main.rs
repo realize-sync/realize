@@ -1,22 +1,22 @@
 use crate::output::Output;
 use crate::transfer::TransferJobStatus;
+use crate::types::ArenaPath;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use output::OutputMode;
 use realize_core::rpc::control::client;
 use realize_core::utils::logging;
-use realize_types::{Arena, Path};
 use std::path::PathBuf;
 use tokio::task::LocalSet;
 
 mod arena_cmd;
-mod arg;
 mod attr_cmd;
 mod output;
 mod peer_cmd;
 #[cfg(test)]
 mod testing;
 mod transfer;
+mod types;
 
 /// Command-line tool for controlling a running instance of realize-daemon
 #[derive(Parser, Debug)]
@@ -89,14 +89,14 @@ enum TransferCommands {
     /// Reset a transfer job so it is aborted and rescheduled
     Reset {
         /// Transfer job path in the format "[{arena}]/{path}"
-        #[arg(value_parser = arg::parse_arena_path)]
-        path: (Arena, Path),
+        #[arg(value_parser = ArenaPath::parse)]
+        path: ArenaPath,
     },
     /// Cancel a transfer job so it is aborted and not rescheduled
     Cancel {
         /// Transfer job path in the format "[{arena}]/{path}"
-        #[arg(value_parser = arg::parse_arena_path)]
-        path: (Arena, Path),
+        #[arg(value_parser = ArenaPath::parse)]
+        path: ArenaPath,
     },
 }
 
@@ -331,6 +331,8 @@ async fn execute(cli: Cli, output: &Output) -> anyhow::Result<i32> {
 
 #[cfg(test)]
 mod tests {
+    use realize_types::{Arena, Path};
+
     use super::*;
 
     #[test]
@@ -340,7 +342,10 @@ mod tests {
             Commands::Transfer {
                 command: TransferCommands::Reset { path },
             } => {
-                assert_eq!(path, (Arena::from("myarena"), Path::parse("dir/file.txt")?));
+                assert_eq!(
+                    path,
+                    ArenaPath::new(Arena::from("myarena"), Path::parse("dir/file.txt")?)
+                );
             }
             other => anyhow::bail!("unexpected command: {other:?}"),
         }
@@ -355,7 +360,10 @@ mod tests {
             Commands::Transfer {
                 command: TransferCommands::Cancel { path },
             } => {
-                assert_eq!(path, (Arena::from("myarena"), Path::parse("dir/file.txt")?));
+                assert_eq!(
+                    path,
+                    ArenaPath::new(Arena::from("myarena"), Path::parse("dir/file.txt")?)
+                );
             }
             other => anyhow::bail!("unexpected command: {other:?}"),
         }
