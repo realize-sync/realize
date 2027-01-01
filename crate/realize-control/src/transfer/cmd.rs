@@ -171,7 +171,7 @@ mod tests {
     use realize_core::rpc::control::control_capnp::{
         JobAction, TransferState, control, job_info, transfer, transfer_notification,
     };
-    use realize_types::{Arena, Path};
+    use realize_types::{Arena, Path, UnixTime};
     use std::cell::RefCell;
     use std::collections::BTreeMap;
     use std::rc::Rc;
@@ -215,6 +215,12 @@ mod tests {
         fn with_bytes(mut self, available_bytes: u64, total_bytes: u64) -> Self {
             self.available_bytes = available_bytes;
             self.total_bytes = total_bytes;
+            self
+        }
+
+        fn with_failure(mut self, failure_count: u32, backoff: u64) -> Self {
+            self.failure_count = failure_count;
+            self.backoff = backoff;
             self
         }
 
@@ -945,6 +951,173 @@ mod tests {
 
                 let (status, _) = fixture.finish().await?;
                 assert_eq!(status, 0);
+
+                Ok::<(), anyhow::Error>(())
+            })
+            .await
+    }
+
+    #[tokio::test]
+    async fn transfer_watch_failed_job_with_retry() -> anyhow::Result<()> {
+        let local = LocalSet::new();
+        local
+            .run_until(async {
+                let future_backoff = UnixTime::now().as_secs() + 305;
+                let fixture = WatchFixture::start(vec![
+                    FakeJob::new("myarena", 1, 10, "dir/foo", TransferState::Running)
+                        .with_bytes(1024 * 1024, 4 * 1024 * 1024),
+                    FakeJob::new("myarena", 2, 20, "dir/bar", TransferState::Pending)
+                        .with_failure(1, 1),
+                ])
+                .await?;
+
+                assert_eq!(
+                    fixture.contents(),
+                    "    Download  25% (1.00 MiB/4.00 MiB) [myarena]/dir/foo\n      Failed will retry [myarena]/dir/bar"
+                );
+
+                // Job 1 fails with a backoff in the future.
+                fixture
+                    .state
+                    .borrow_mut()
+                    .jobs
+                    .entry(("myarena".to_string(), 1))
+                    .and_modify(|job| {
+                        job.state = TransferState::Pending;
+                        job.failure_count = 1;
+                        job.backoff = future_backoff;
+                    });
+                fixture
+                    .notify("myarena", 1, 10, |n| {
+                        n.init_stop().init_status().set_failed(());
+                    })
+                    .await?;
+
+                assert_eq!(
+                    fixture.contents(),
+                    "      Failed  25% (1.00 MiB/4.00 MiB) retry in 5m [myarena]/dir/foo\n      Failed will retry [myarena]/dir/bar"
+                );
+
+                // When job 1 becomes pending again, retry info is cleared.
+                fixture
+                    .notify("myarena", 1, 10, |mut n| n.set_pending(()))
+                    .await?;
+                assert_eq!(
+                    fixture.contents(),
+                    "     Pending  25% (1.00 MiB/4.00 MiB) [myarena]/dir/foo\n      Failed will retry [myarena]/dir/bar"
+                );
+
+                // When job 2 starts running, retry info is cleared.
+                fixture
+                    .notify("myarena", 2, 20, |mut n| n.set_start(()))
+                    .await?;
+                assert_eq!(
+                    fixture.contents(),
+                    "     Pending  25% (1.00 MiB/4.00 MiB) [myarena]/dir/foo\n    Download [myarena]/dir/bar"
+                );
+
+                let (status, _) = fixture.finish().await?;
+                assert_eq!(status, 0);
+
+                Ok::<(), anyhow::Error>(())
+            })
+            .await
+    }
+
+    #[tokio::test]
+    async fn execute_transfer_list_empty() -> anyhow::Result<()> {
+        let local = LocalSet::new();
+        local
+            .run_until(async {
+                let fixture = OutputFixture::setup(OutputMode::Normal)?;
+                let (control, _) = fake_control(false);
+
+                let status =
+                    execute_transfer_list(&control, &HashSet::new(), &fixture.output).await?;
+
+                assert_eq!(status, 0);
+                fixture.expected.write_line("No transfer jobs")?;
+                assert_eq!(fixture.expected(), fixture.actual());
+
+                Ok::<(), anyhow::Error>(())
+            })
+            .await
+    }
+
+    #[tokio::test]
+    async fn execute_transfer_list_formats_jobs() -> anyhow::Result<()> {
+        let local = LocalSet::new();
+        local
+            .run_until(async {
+                let mut fixture = OutputFixture::setup(OutputMode::Normal)?;
+                fixture.output.set_stdout_style(false);
+                let (control, state) = fake_control(false);
+                let future_backoff = UnixTime::now().as_secs() + 305;
+                {
+                    let mut s = state.borrow_mut();
+                    for job in [
+                        FakeJob::new("myarena", 1, 10, "dir/pending", TransferState::Pending),
+                        FakeJob::new("myarena", 2, 20, "dir/download", TransferState::Running)
+                            .with_bytes(1024 * 1024, 4 * 1024 * 1024),
+                        FakeJob::new("myarena", 3, 30, "dir/foo", TransferState::Pending)
+                            .with_bytes(512 * 1024, 1024 * 1024)
+                            .with_failure(1, future_backoff),
+                        FakeJob::new("myarena", 4, 40, "dir/retry", TransferState::Pending)
+                            .with_failure(1, 1),
+                        FakeJob::new("myarena", 5, 50, "dir/cancelled", TransferState::Idle)
+                            .with_failure(1, 0),
+                    ] {
+                        s.jobs.insert((job.arena.clone(), job.pathid), job);
+                    }
+                }
+
+                let status =
+                    execute_transfer_list(&control, &HashSet::new(), &fixture.output).await?;
+
+                assert_eq!(status, 0);
+                assert_eq!(
+                    fixture.actual.contents(),
+                    concat!(
+                        "     Pending [myarena]/dir/pending\n",
+                        "    Download  25% (1.00 MiB/4.00 MiB) [myarena]/dir/download\n",
+                        "      Failed  50% (512.00 KiB/1.00 MiB) retry in 5m [myarena]/dir/foo\n",
+                        "      Failed will retry [myarena]/dir/retry\n",
+                        "   Cancelled [myarena]/dir/cancelled",
+                    )
+                );
+
+                Ok::<(), anyhow::Error>(())
+            })
+            .await
+    }
+
+    #[tokio::test]
+    async fn execute_transfer_list_filters_by_status() -> anyhow::Result<()> {
+        let local = LocalSet::new();
+        local
+            .run_until(async {
+                let mut fixture = OutputFixture::setup(OutputMode::Normal)?;
+                fixture.output.set_stdout_style(false);
+                let (control, state) = fake_control(false);
+                {
+                    let mut s = state.borrow_mut();
+                    for job in [
+                        FakeJob::new("myarena", 1, 10, "dir/pending", TransferState::Pending),
+                        FakeJob::new("myarena", 2, 20, "dir/failed", TransferState::Pending)
+                            .with_failure(1, 1),
+                    ] {
+                        s.jobs.insert((job.arena.clone(), job.pathid), job);
+                    }
+                }
+                let filter = HashSet::from([TransferJobStatus::Failed]);
+
+                let status = execute_transfer_list(&control, &filter, &fixture.output).await?;
+
+                assert_eq!(status, 0);
+                assert_eq!(
+                    fixture.actual.contents(),
+                    "      Failed will retry [myarena]/dir/failed"
+                );
 
                 Ok::<(), anyhow::Error>(())
             })

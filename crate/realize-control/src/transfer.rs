@@ -6,7 +6,7 @@ use capnp::capability::Promise;
 use console::StyledObject;
 use core::fmt;
 use indicatif::{
-    HumanBytes, HumanDuration, MultiProgress, ProgressBar, ProgressDrawTarget, ProgressStyle,
+    BinaryBytes, HumanDuration, MultiProgress, ProgressBar, ProgressDrawTarget, ProgressStyle,
 };
 use realize_core::rpc::control::control_capnp::job_status;
 use realize_core::rpc::control::control_capnp::transfer;
@@ -14,6 +14,7 @@ use realize_core::rpc::control::control_capnp::transfer_notification;
 use realize_core::rpc::control::control_capnp::{self, JobAction, TransferState};
 use realize_types::{Arena, UnixTime};
 use std::cell::RefCell;
+use std::cmp;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::time::Duration;
@@ -57,13 +58,12 @@ impl TransferJobStatus {
         }
     }
 
-    fn format(&self, output: &Output) -> StyledObject<&str> {
-        let styled = output.for_stdout(self.as_str());
+    fn style<'a>(&self, output: &Output, text: &'a str) -> StyledObject<&'a str> {
+        let styled = output.for_stdout(text);
         match self {
-            TransferJobStatus::Pending => styled.progress(),
+            TransferJobStatus::Pending | TransferJobStatus::Download => styled.progress(),
             TransferJobStatus::Cancelled => styled.error(),
             TransferJobStatus::Failed => styled.warn(),
-            TransferJobStatus::Download => styled.progress(),
         }
     }
 
@@ -84,7 +84,7 @@ impl TransferJobStatus {
                 "{prefix:>12.red.bold} {percent:>3}% ({bytes}/{total_bytes}) {wide_msg}"
             }
         })
-        .unwrap()
+        .unwrap() // template strings are static and valid
         .progress_chars("=> ")
     }
 }
@@ -101,10 +101,10 @@ impl fmt::Display for TransferRetry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             TransferRetry::After(duration) => {
-                write!(f, " retry after {}", HumanDuration(*duration))?;
+                write!(f, "retry in {:#} ", HumanDuration(*duration))?;
             }
             TransferRetry::Unspecified => {
-                f.write_str(" will retry")?;
+                f.write_str("will retry ")?;
             }
             _ => {}
         }
@@ -125,14 +125,17 @@ impl fmt::Display for Availability {
             Availability::Bytes {
                 available: avail,
                 total,
-            } => {
-                let percent = (avail * 100) / total;
-                let total = HumanBytes(*total);
-                let avail = HumanBytes(*avail);
+            } if *total > 0 => {
+                let percent = cmp::min(
+                    ((*avail as f64) / (*total as f64) * 100.0).round() as u8,
+                    100u8,
+                );
+                let total = BinaryBytes(*total);
+                let avail = BinaryBytes(*avail);
 
-                write!(f, " {percent:>3}% [{avail}/{total}]")?;
+                write!(f, " {percent:>3}% ({avail}/{total})")?;
             }
-            Availability::Unknown => {}
+            _ => {}
         }
 
         Ok(())
@@ -220,22 +223,35 @@ impl TransferJob {
         })
     }
 
+    /// Return the prefix label for this job.
+    fn prefix(&self) -> &'static str {
+        if self.status == TransferJobStatus::Download
+            && let Some(action) = self.action
+        {
+            action_name(action)
+        } else {
+            self.status.as_str()
+        }
+    }
+
+    /// Return the message (path and retry status) for this job.
+    fn message(&self) -> String {
+        format!("{}[{}]/{}", self.retry, self.arena, self.path)
+    }
+
     /// Format the object for {Output}
     fn format(&self, output: &Output) -> String {
         format!(
-            "{:<9} [{}]/{}{}{}",
-            self.status.format(output),
-            self.arena,
-            self.path,
-            self.retry,
+            "{:>12}{} {}",
+            self.status.style(output, self.prefix()),
             self.availability,
+            self.message(),
         )
     }
 
     /// Create a progress bar for the job and add it to `multi`.
     fn create_bar(&self, multi: &MultiProgress) -> ProgressBar {
         let bar = ProgressBar::with_draw_target(None, ProgressDrawTarget::hidden());
-        bar.set_message(format!("[{}]/{}", self.arena, self.path));
         let mut bar = multi.add(bar);
         self.update_bar(&mut bar);
 
@@ -252,13 +268,8 @@ impl TransferJob {
             bar.set_style(self.status.bar_style(false));
             bar.unset_length();
         }
-        if self.status == TransferJobStatus::Download
-            && let Some(action) = self.action
-        {
-            bar.set_prefix(action_name(action));
-        } else {
-            bar.set_prefix(self.status.as_str());
-        }
+        bar.set_prefix(self.prefix());
+        bar.set_message(self.message());
     }
 }
 
@@ -473,6 +484,7 @@ impl TransferJobsUpdater {
                 self.modify_job(arena, pathid, jobid, |job_mut| {
                     job_mut.status = TransferJobStatus::Pending;
                     job_mut.action = None;
+                    job_mut.retry = TransferRetry::NotNeeded;
                     self.notify_watchers();
                 })
                 .await?;
@@ -482,6 +494,7 @@ impl TransferJobsUpdater {
                 self.modify_job(arena, pathid, jobid, |job_mut| {
                     job_mut.status = TransferJobStatus::Download;
                     job_mut.action = None;
+                    job_mut.retry = TransferRetry::NotNeeded;
                     self.notify_watchers();
                 })
                 .await?;
@@ -518,9 +531,13 @@ impl TransferJobsUpdater {
                 let update = update?;
                 log::trace!("TransferSubscriber RECV UpdateByteCount {arena} {jobid}");
                 self.modify_job(arena, pathid, jobid, |job_mut| {
-                    job_mut.availability = Availability::Bytes {
-                        available: update.get_current_bytes(),
-                        total: update.get_total_bytes(),
+                    job_mut.availability = if update.get_total_bytes() > 0 {
+                        Availability::Bytes {
+                            available: update.get_current_bytes(),
+                            total: update.get_total_bytes(),
+                        }
+                    } else {
+                        Availability::Unknown
                     };
                     self.notify_watchers();
                 })
@@ -571,5 +588,209 @@ impl transfer::subscriber::Server for TransferJobsUpdater {
 
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::output::OutputMode;
+    use crate::testing::{OutputFixture, forced_style};
+    use indicatif::{InMemoryTerm, TermLike};
+
+    fn make_job(status: TransferJobStatus) -> TransferJob {
+        TransferJob {
+            arena: Arena::from("myarena"),
+            pathid: PathId(1),
+            jobid: JobId(10),
+            path: "dir/foo".to_string(),
+            status,
+            action: None,
+            retry: TransferRetry::NotNeeded,
+            availability: Availability::Unknown,
+        }
+    }
+
+    fn render_bar(job: &TransferJob) -> String {
+        let term = InMemoryTerm::new(24, 80);
+        let multi =
+            MultiProgress::with_draw_target(ProgressDrawTarget::term_like(Box::new(term.clone())));
+        let bar = job.create_bar(&multi);
+        let contents = term.contents();
+        bar.abandon();
+        contents
+    }
+
+    fn render_list(job: &TransferJob) -> anyhow::Result<String> {
+        let mut fixture = OutputFixture::setup(OutputMode::Normal)?;
+        fixture.output.set_stdout_style(false);
+        Ok(job.format(&fixture.output))
+    }
+
+    #[test]
+    fn format_and_bar_consistent_pending() -> anyhow::Result<()> {
+        let job = make_job(TransferJobStatus::Pending);
+        let expected = "     Pending [myarena]/dir/foo";
+
+        assert_eq!(render_list(&job)?, expected);
+        assert_eq!(render_bar(&job), expected);
+
+        Ok(())
+    }
+
+    #[test]
+    fn format_and_bar_consistent_download_with_bytes() -> anyhow::Result<()> {
+        let mut job = make_job(TransferJobStatus::Download);
+        job.availability = Availability::Bytes {
+            available: 1024 * 1024,
+            total: 4 * 1024 * 1024,
+        };
+        let expected = "    Download  25% (1.00 MiB/4.00 MiB) [myarena]/dir/foo";
+
+        assert_eq!(render_list(&job)?, expected);
+        assert_eq!(render_bar(&job), expected);
+
+        Ok(())
+    }
+
+    #[test]
+    fn format_and_bar_consistent_download_with_action() -> anyhow::Result<()> {
+        let mut job = make_job(TransferJobStatus::Download);
+        job.action = Some(JobAction::Verify);
+        job.availability = Availability::Bytes {
+            available: 0,
+            total: 2 * 1024 * 1024,
+        };
+        let expected = "      Verify   0% (0 B/2.00 MiB) [myarena]/dir/foo";
+
+        assert_eq!(render_list(&job)?, expected);
+        assert_eq!(render_bar(&job), expected);
+
+        Ok(())
+    }
+
+    #[test]
+    fn format_and_bar_consistent_failed_retry_after() -> anyhow::Result<()> {
+        let mut job = make_job(TransferJobStatus::Failed);
+        job.retry = TransferRetry::After(Duration::from_secs(300));
+        let expected = "      Failed retry in 5m [myarena]/dir/foo";
+
+        assert_eq!(render_list(&job)?, expected);
+        assert_eq!(render_bar(&job), expected);
+
+        Ok(())
+    }
+
+    #[test]
+    fn format_and_bar_consistent_failed_will_retry_with_bytes() -> anyhow::Result<()> {
+        let mut job = make_job(TransferJobStatus::Failed);
+        job.retry = TransferRetry::Unspecified;
+        job.availability = Availability::Bytes {
+            available: 512 * 1024,
+            total: 1024 * 1024,
+        };
+        let expected = "      Failed  50% (512.00 KiB/1.00 MiB) will retry [myarena]/dir/foo";
+
+        assert_eq!(render_list(&job)?, expected);
+        assert_eq!(render_bar(&job), expected);
+
+        Ok(())
+    }
+
+    #[test]
+    fn format_and_bar_consistent_cancelled_with_bytes() -> anyhow::Result<()> {
+        let mut job = make_job(TransferJobStatus::Cancelled);
+        job.retry = TransferRetry::Never;
+        job.availability = Availability::Bytes {
+            available: 4 * 1024 * 1024,
+            total: 4 * 1024 * 1024,
+        };
+        let expected = "   Cancelled 100% (4.00 MiB/4.00 MiB) [myarena]/dir/foo";
+
+        assert_eq!(render_list(&job)?, expected);
+        assert_eq!(render_bar(&job), expected);
+
+        Ok(())
+    }
+
+    #[test]
+    fn format_styled_output() -> anyhow::Result<()> {
+        let fixture = OutputFixture::setup(OutputMode::Normal)?;
+
+        let pending = make_job(TransferJobStatus::Pending);
+        let mut failed = make_job(TransferJobStatus::Failed);
+        failed.retry = TransferRetry::After(Duration::from_secs(30));
+        failed.availability = Availability::Bytes {
+            available: 1024 * 1024,
+            total: 4 * 1024 * 1024,
+        };
+        let mut cancelled = make_job(TransferJobStatus::Cancelled);
+        cancelled.retry = TransferRetry::Never;
+
+        fixture.output.print_info(pending.format(&fixture.output));
+        fixture.output.print_info(failed.format(&fixture.output));
+        fixture.output.print_info(cancelled.format(&fixture.output));
+
+        fixture.expected.write_line(&format!(
+            "{:>12} [myarena]/dir/foo",
+            forced_style("Pending").cyan().bold()
+        ))?;
+        fixture.expected.write_line(&format!(
+            "{:>12}  25% (1.00 MiB/4.00 MiB) retry in 30s [myarena]/dir/foo",
+            forced_style("Failed").yellow().bold()
+        ))?;
+        fixture.expected.write_line(&format!(
+            "{:>12} [myarena]/dir/foo",
+            forced_style("Cancelled").red().bold()
+        ))?;
+
+        assert_eq!(fixture.expected(), fixture.actual());
+
+        Ok(())
+    }
+
+    #[test]
+    fn update_bar_updates_and_clears_retry() -> anyhow::Result<()> {
+        let term = InMemoryTerm::new(24, 80);
+        let multi =
+            MultiProgress::with_draw_target(ProgressDrawTarget::term_like(Box::new(term.clone())));
+
+        let mut job = make_job(TransferJobStatus::Download);
+        let mut bar = job.create_bar(&multi);
+        assert_eq!(term.contents(), "    Download [myarena]/dir/foo");
+
+        job.status = TransferJobStatus::Failed;
+        job.retry = TransferRetry::After(Duration::from_secs(300));
+        job.availability = Availability::Bytes {
+            available: 1024 * 1024,
+            total: 4 * 1024 * 1024,
+        };
+        job.update_bar(&mut bar);
+        assert_eq!(
+            term.contents(),
+            "      Failed  25% (1.00 MiB/4.00 MiB) retry in 5m [myarena]/dir/foo"
+        );
+
+        job.status = TransferJobStatus::Pending;
+        job.retry = TransferRetry::NotNeeded;
+        job.update_bar(&mut bar);
+        assert_eq!(
+            term.contents(),
+            "     Pending  25% (1.00 MiB/4.00 MiB) [myarena]/dir/foo"
+        );
+
+        bar.abandon();
+        Ok(())
+    }
+
+    #[test]
+    fn availability_zero_total_displays_empty() -> anyhow::Result<()> {
+        let avail = Availability::Bytes {
+            available: 0,
+            total: 0,
+        };
+        assert_eq!(avail.to_string(), "");
+
+        Ok(())
     }
 }
