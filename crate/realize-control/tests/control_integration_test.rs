@@ -12,16 +12,8 @@ use std::time::Duration;
 use tokio::process::Command;
 use tokio::task::LocalSet;
 
-fn command_path(cmd: &str) -> PathBuf {
-    // Expecting a path for the current exe to look like
-    // target/debug/deps/integration_test
-    std::env::current_exe()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .join(cmd)
+fn command_path() -> &'static str {
+    env!("CARGO_BIN_EXE_realize")
 }
 
 struct Fixture {
@@ -82,7 +74,7 @@ impl Fixture {
     }
 
     pub fn control_command(&self, args: &[&str]) -> anyhow::Result<Command> {
-        let mut cmd = tokio::process::Command::new(command_path("realize"));
+        let mut cmd = tokio::process::Command::new(command_path());
         cmd.arg("--socket")
             .arg(&self.socket)
             .args(args)

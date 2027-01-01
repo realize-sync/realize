@@ -22,18 +22,8 @@ use tokio::process::Command;
 use tokio::task::JoinHandle;
 use tokio::task::LocalSet;
 
-fn command_path() -> PathBuf {
-    // Expecting a path for the current exe to look like
-    // target/debug/deps/integration_test
-    // TODO: fix this. CARGO_BIN_EXE_ mysteriously stopped working
-    // after transitioning to a workspace.
-    std::env::current_exe()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .join("realized")
+fn command_path() -> &'static str {
+    env!("CARGO_BIN_EXE_realized")
 }
 
 struct Fixture {
