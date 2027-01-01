@@ -149,6 +149,7 @@ type JobProcessor = Box<
     dyn (Fn(
             &Arc<ArenaDatabase>,
             JobId,
+            PathId,
             StorageJob,
         ) -> BoxFuture<'static, Result<JobStatus, anyhow::Error>>)
         + Sync
@@ -179,13 +180,15 @@ impl Engine {
         job_processor: F,
     ) -> Arc<Engine>
     where
-        F: Fn(&Arc<ArenaDatabase>, JobId, StorageJob) -> Fut + Sync + Send + 'static,
+        F: Fn(&Arc<ArenaDatabase>, JobId, PathId, StorageJob) -> Fut + Sync + Send + 'static,
         Fut: Future<Output = Result<JobStatus, anyhow::Error>> + Send + 'static,
     {
         Arc::new(Engine {
             db: Arc::clone(db),
             retry_strategy: Box::new(job_retry_strategy),
-            processor: Box::new(move |db, jobid, job| Box::pin(job_processor(db, jobid, job))),
+            processor: Box::new(move |db, jobid, pathid, job| {
+                Box::pin(job_processor(db, jobid, pathid, job))
+            }),
         })
     }
 
@@ -389,7 +392,7 @@ impl Engine {
                 let this = Arc::clone(self);
                 let job = job.clone();
                 async move {
-                    let fut = (this.processor)(&this.db, jobid, job);
+                    let fut = (this.processor)(&this.db, jobid, pathid, job);
                     drop(this);
                     fut.await
                 }
@@ -738,7 +741,7 @@ mod tests {
     async fn shutdown_when_idle() -> anyhow::Result<()> {
         let fixture = Fixture::setup()?;
 
-        let handle = Engine::new(&fixture.db, never_retry, |_, _, _| async {
+        let handle = Engine::new(&fixture.db, never_retry, |_, _, _, _| async {
             Ok(JobStatus::Done)
         })
         .start();
@@ -756,7 +759,7 @@ mod tests {
         fixture.create_file(&path2)?;
 
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let handle = Engine::new(&fixture.db, never_retry, move |_, _, job| {
+        let handle = Engine::new(&fixture.db, never_retry, move |_, _, _, job| {
             let tx = tx.clone();
             async move {
                 let _ = tx.send(job);
@@ -791,7 +794,7 @@ mod tests {
     async fn processes_new_job_after_startup() -> anyhow::Result<()> {
         let fixture = Fixture::setup()?;
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let handle = Engine::new(&fixture.db, never_retry, move |_, _, job| {
+        let handle = Engine::new(&fixture.db, never_retry, move |_, _, _, job| {
             let tx = tx.clone();
             async move {
                 let _ = tx.send(job);
@@ -858,7 +861,7 @@ mod tests {
             {
                 let attempts = Arc::clone(&attempts);
                 let create_err = create_err.clone();
-                move |_, _, _| {
+                move |_, _, _, _| {
                     let attempts = Arc::clone(&attempts);
                     let create_err = create_err.clone();
                     async move {
@@ -901,7 +904,7 @@ mod tests {
             },
             {
                 let attempts = Arc::clone(&attempts);
-                move |_, _, _| {
+                move |_, _, _, _| {
                     let attempts = Arc::clone(&attempts);
                     async move {
                         attempts.fetch_add(1, Ordering::SeqCst);
@@ -941,7 +944,7 @@ mod tests {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let handle = Engine::new(&fixture.db, never_retry, {
             let seen = Arc::clone(&seen);
-            move |_, _, job| {
+            move |_, _, _, job| {
                 let seen = Arc::clone(&seen);
                 async move {
                     seen.lock().unwrap().push(job);
@@ -986,7 +989,7 @@ mod tests {
 
         let started = Instant::now();
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let handle = Engine::new(&fixture.db, never_retry, move |_, _, job| {
+        let handle = Engine::new(&fixture.db, never_retry, move |_, _, _, job| {
             let tx = tx.clone();
             async move {
                 let _ = tx.send((Instant::now(), job));
@@ -1023,7 +1026,7 @@ mod tests {
 
         let fail_first = Arc::new(AtomicBool::new(true));
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let engine = Engine::new(&fixture.db, always_retry, move |_, _, job| {
+        let engine = Engine::new(&fixture.db, always_retry, move |_, _, _, job| {
             let fail_first = Arc::clone(&fail_first);
             let tx = tx.clone();
             async move {
@@ -1091,7 +1094,7 @@ mod tests {
         let (started_tx, mut started_rx) = mpsc::unbounded_channel();
         let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel();
         let dropped_tx = Arc::new(Mutex::new(Some(dropped_tx)));
-        let handle = Engine::new(&fixture.db, never_retry, move |_, _, _| {
+        let handle = Engine::new(&fixture.db, never_retry, move |_, _, _, _| {
             let started_tx = started_tx.clone();
             let dropped_tx = Arc::clone(&dropped_tx);
             async move {
@@ -1121,7 +1124,7 @@ mod tests {
         let pathid = fixture.create_file(&path)?;
 
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let handle = Engine::new(&fixture.db, always_retry, move |_, _, job| {
+        let handle = Engine::new(&fixture.db, always_retry, move |_, _, _, job| {
             let tx = tx.clone();
             async move {
                 let _ = tx.send(job.clone());
@@ -1170,7 +1173,7 @@ mod tests {
         let pathid = fixture.create_file(&path)?;
 
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let handle = Engine::new(&fixture.db, never_retry, move |_, _, job| {
+        let handle = Engine::new(&fixture.db, never_retry, move |_, _, _, job| {
             let tx = tx.clone();
             async move {
                 let _ = tx.send(job);
@@ -1212,7 +1215,7 @@ mod tests {
         let engine = Engine::new(&fixture.db, always_retry, {
             let attempts = Arc::clone(&attempts);
             let v1_release = Arc::clone(&v1_release);
-            move |_, _, _| {
+            move |_, _, _, _| {
                 let attempts = Arc::clone(&attempts);
                 let v1_started_tx = v1_started_tx.clone();
                 let v1_release = Arc::clone(&v1_release);
@@ -1302,7 +1305,7 @@ mod tests {
 
         let engine = Engine::new(&fixture.db, always_retry, {
             let deleted_path = deleted_path.clone();
-            move |_, _, job| {
+            move |_, _, _, job| {
                 let deleted_path = deleted_path.clone();
                 let deleted_tx = deleted_tx.clone();
                 let fail_deleted = Arc::clone(&fail_deleted);
@@ -1378,7 +1381,7 @@ mod tests {
 
         let handle = Engine::new(&fixture.db, never_retry, {
             let panic_path = panic_path.clone();
-            move |_, _, job| {
+            move |_, _, _, job| {
                 let panic_path = panic_path.clone();
                 async move {
                     match &job {
@@ -1442,7 +1445,7 @@ mod tests {
             },
             {
                 let attempts = Arc::clone(&attempts);
-                move |_, _, _| {
+                move |_, _, _, _| {
                     let attempts = Arc::clone(&attempts);
                     async move {
                         let n = attempts.fetch_add(1, Ordering::SeqCst) + 1;
@@ -1474,7 +1477,7 @@ mod tests {
         let (tx, rx) = mpsc::channel(16);
         let fail_first = Arc::new(AtomicBool::new(true));
         let (started_tx, mut started_rx) = mpsc::unbounded_channel();
-        let engine = Engine::new(&fixture.db, always_retry, move |_, _, job| {
+        let engine = Engine::new(&fixture.db, always_retry, move |_, _, _, job| {
             let fail_first = Arc::clone(&fail_first);
             let started_tx = started_tx.clone();
             async move {
@@ -1543,7 +1546,7 @@ mod tests {
 
         let (started_tx, mut started_rx) = mpsc::unbounded_channel();
         let (aborted_tx, mut aborted_rx) = mpsc::unbounded_channel();
-        let engine = Engine::new(&fixture.db, never_retry, move |_, jobid, _| {
+        let engine = Engine::new(&fixture.db, never_retry, move |_, jobid, _, _| {
             let started_tx = started_tx.clone();
             let aborted_tx = aborted_tx.clone();
             async move {
@@ -1558,12 +1561,21 @@ mod tests {
         let handle = engine.start();
 
         // First attempt (JobId(1)) starts and hangs.
-        assert_eq!(JobId(1), time::timeout(TIMEOUT, started_rx.recv()).await?.unwrap());
+        assert_eq!(
+            JobId(1),
+            time::timeout(TIMEOUT, started_rx.recv()).await?.unwrap()
+        );
 
         // Reset aborts JobId(1) and schedules JobId(2), which succeeds.
         assert!(crate::arena::job::reset_job(&fixture.db, &path).await?);
-        assert_eq!(JobId(1), time::timeout(TIMEOUT, aborted_rx.recv()).await?.unwrap());
-        assert_eq!(JobId(2), time::timeout(TIMEOUT, started_rx.recv()).await?.unwrap());
+        assert_eq!(
+            JobId(1),
+            time::timeout(TIMEOUT, aborted_rx.recv()).await?.unwrap()
+        );
+        assert_eq!(
+            JobId(2),
+            time::timeout(TIMEOUT, started_rx.recv()).await?.unwrap()
+        );
         fixture
             .wait_until(|| Ok(fixture.get_job(pathid)?.is_none()))
             .await?;
@@ -1581,7 +1593,7 @@ mod tests {
 
         let (started_tx, mut started_rx) = mpsc::unbounded_channel();
         let (aborted_tx, mut aborted_rx) = mpsc::unbounded_channel();
-        let engine = Engine::new(&fixture.db, always_retry, move |_, jobid, _| {
+        let engine = Engine::new(&fixture.db, always_retry, move |_, jobid, _, _| {
             let started_tx = started_tx.clone();
             let aborted_tx = aborted_tx.clone();
             async move {
@@ -1595,11 +1607,17 @@ mod tests {
         let handle = engine.start();
 
         // First attempt (JobId(1)) starts and hangs.
-        assert_eq!(JobId(1), time::timeout(TIMEOUT, started_rx.recv()).await?.unwrap());
+        assert_eq!(
+            JobId(1),
+            time::timeout(TIMEOUT, started_rx.recv()).await?.unwrap()
+        );
 
         // Cancel aborts JobId(1) and leaves JobId(2) abandoned (failure_count = 1, backoff = None).
         assert!(crate::arena::job::cancel_job(&fixture.db, &path).await?);
-        assert_eq!(JobId(1), time::timeout(TIMEOUT, aborted_rx.recv()).await?.unwrap());
+        assert_eq!(
+            JobId(1),
+            time::timeout(TIMEOUT, aborted_rx.recv()).await?.unwrap()
+        );
 
         assert_eq!(
             Some(JobTableEntry {

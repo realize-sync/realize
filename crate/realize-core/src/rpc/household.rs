@@ -1422,10 +1422,10 @@ mod tests {
         fixture
             .with_two_peers()
             .await?
-            .interconnected()
             .run(async |household_a, _| {
                 let b = HouseholdFixture::b();
                 let c = HouseholdFixture::c();
+                rpc::testing::connect(&household_a, b).await?;
 
                 assert_eq!(
                     HashMap::from([

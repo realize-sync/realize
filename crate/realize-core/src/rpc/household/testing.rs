@@ -47,7 +47,11 @@ impl store::Server for FakeStore {
         Promise::ok(())
     }
 
-    fn arenas(self: Rc<Self>, _: ArenasParams, mut results: ArenasResults) -> Promise<(), capnp::Error> {
+    fn arenas(
+        self: Rc<Self>,
+        _: ArenasParams,
+        mut results: ArenasResults,
+    ) -> Promise<(), capnp::Error> {
         let mut list = results.get().init_arenas(1);
         list.set(0, HouseholdFixture::test_arena().as_str());
 

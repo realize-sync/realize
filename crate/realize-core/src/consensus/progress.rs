@@ -1,5 +1,5 @@
 use super::types::{JobAction, TransferNotification};
-use realize_storage::JobId;
+use realize_storage::{JobId, PathId};
 use realize_types::Arena;
 use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
@@ -18,6 +18,7 @@ pub(crate) struct TxByteCountProgress {
     tx: broadcast::Sender<TransferNotification>,
     arena: Arena,
     job_id: JobId,
+    pathid: PathId,
     resolution_bytes: u64,
     burst_limiter: Duration,
     last_bytecount_update: Option<(u64, u64, Instant)>,
@@ -28,11 +29,13 @@ impl TxByteCountProgress {
     pub(crate) fn new(
         arena: Arena,
         job_id: JobId,
+        pathid: PathId,
         tx: broadcast::Sender<TransferNotification>,
     ) -> Self {
         Self {
             arena,
             job_id,
+            pathid,
             tx,
             resolution_bytes: 1,
             burst_limiter: Duration::ZERO,
@@ -88,6 +91,7 @@ impl ByteCountProgress for TxByteCountProgress {
         let _ = self.tx.send(TransferNotification::UpdateAction {
             arena: self.arena,
             job_id: self.job_id,
+            pathid: self.pathid,
             action,
         });
     }
@@ -97,6 +101,7 @@ impl ByteCountProgress for TxByteCountProgress {
             let _ = self.tx.send(TransferNotification::UpdateByteCount {
                 arena: self.arena,
                 job_id: self.job_id,
+                pathid: self.pathid,
                 current_bytes,
                 total_bytes,
             });
@@ -189,6 +194,7 @@ mod tests {
             TxByteCountProgress::new(
                 Arena::from("myarena"),
                 JobId(1),
+                PathId(99),
                 self.tx.take().expect("tx already taken"),
             )
         }
@@ -220,11 +226,13 @@ mod tests {
                 TransferNotification::UpdateAction {
                     arena: Arena::from("myarena"),
                     job_id: JobId(1),
+                    pathid: PathId(99),
                     action: JobAction::Download,
                 },
                 TransferNotification::UpdateByteCount {
                     arena: Arena::from("myarena"),
                     job_id: JobId(1),
+                    pathid: PathId(99),
                     current_bytes: 0,
                     total_bytes: 1024,
                 }

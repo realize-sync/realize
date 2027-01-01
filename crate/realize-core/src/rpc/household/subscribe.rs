@@ -11,10 +11,10 @@ use realize_types::Arena;
 use realize_types::Peer;
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::rc::Rc;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
-use std::rc::Rc;
 
 /// Subscribe to notifications from the given client and use it to
 /// update the cache.

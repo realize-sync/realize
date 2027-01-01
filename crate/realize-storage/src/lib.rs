@@ -42,6 +42,7 @@ pub trait JobProcessor: Sync + Send + 'static {
         &self,
         arena: Arena,
         job_id: JobId,
+        pathid: PathId,
         job: Job,
     ) -> impl Future<Output = Result<JobStatus, anyhow::Error>> + Send;
 }
@@ -52,6 +53,7 @@ pub(crate) trait DynJobProcessor: Sync + Send + 'static {
         &self,
         arena: Arena,
         job_id: JobId,
+        pathid: PathId,
         job: Job,
     ) -> BoxFuture<'_, Result<JobStatus, anyhow::Error>>;
 }
@@ -61,9 +63,10 @@ impl<P: JobProcessor> DynJobProcessor for P {
         &self,
         arena: Arena,
         job_id: JobId,
+        pathid: PathId,
         job: Job,
     ) -> BoxFuture<'_, Result<JobStatus, anyhow::Error>> {
-        Box::pin(JobProcessor::process(self, arena, job_id, job))
+        Box::pin(JobProcessor::process(self, arena, job_id, pathid, job))
     }
 }
 
@@ -435,6 +438,7 @@ mod tests {
             &self,
             _arena: Arena,
             _job_id: JobId,
+            _pathid: PathId,
             _job: Job,
         ) -> impl Future<Output = Result<JobStatus, anyhow::Error>> + Send {
             future::ready(Ok(self.status.clone()))
@@ -524,7 +528,7 @@ mod tests {
         assert_eq!(
             JobStatus::Abandoned("first"),
             processor1
-                .process(fixture.arena, JobId(1), job.clone())
+                .process(fixture.arena, JobId(1), PathId(99), job.clone())
                 .await?
         );
         drop(processor1);
@@ -552,7 +556,9 @@ mod tests {
             .expect("processor2 should remain registered");
         assert_eq!(
             JobStatus::Done,
-            processor2.process(fixture.arena, JobId(2), job).await?
+            processor2
+                .process(fixture.arena, JobId(2), PathId(99), job)
+                .await?
         );
         drop(processor2);
 

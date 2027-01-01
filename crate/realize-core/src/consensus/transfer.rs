@@ -4,7 +4,7 @@ use crate::consensus::jobs::{self, JobError};
 use crate::consensus::progress::TxByteCountProgress;
 use crate::consensus::types::TransferNotification;
 use crate::rpc::{Household, HouseholdOperationError, PeerStatus};
-use realize_storage::{Job, JobId, JobProcessor, JobStatus, Storage, StorageError};
+use realize_storage::{Job, JobId, JobProcessor, JobStatus, PathId, Storage, StorageError};
 use realize_types::Arena;
 use std::sync::Arc;
 use std::time::Duration;
@@ -66,11 +66,12 @@ impl JobProcessor for Transfer {
         &self,
         arena: Arena,
         job_id: JobId,
+        pathid: PathId,
         job: Job,
     ) -> Result<JobStatus, anyhow::Error> {
         let job = &job;
         self.inner
-            .run_processor(arena, job_id, |progress, shutdown| async move {
+            .run_processor(arena, job_id, pathid, |progress, shutdown| async move {
                 let mut progress = progress
                     .with_min_byte_delta(1024)
                     .with_burst_limit(Duration::from_millis(500));
@@ -190,6 +191,7 @@ impl<C: GetPeerStatus> InnerTransfer<C> {
         &self,
         arena: Arena,
         job_id: JobId,
+        pathid: PathId,
         processor: P,
     ) -> Result<JobStatus, anyhow::Error>
     where
@@ -199,15 +201,21 @@ impl<C: GetPeerStatus> InnerTransfer<C> {
         let mut enabled_rx = self.enabled_tx.subscribe();
         let mut should_wait_for_new_peer = None;
         loop {
-            let _ = self
-                .notif_tx
-                .send(TransferNotification::Pending { arena, job_id });
+            let _ = self.notif_tx.send(TransferNotification::Pending {
+                arena,
+                job_id,
+                pathid,
+            });
             let idle_notification = scopeguard::guard((), {
                 // Send an idle notification if this pending job is
                 // abandoned, including if the current task is aborted.
                 let tx = self.notif_tx.clone();
                 move |()| {
-                    let _ = tx.send(TransferNotification::Idle { arena, job_id });
+                    let _ = tx.send(TransferNotification::Idle {
+                        arena,
+                        job_id,
+                        pathid,
+                    });
                 }
             });
 
@@ -223,15 +231,18 @@ impl<C: GetPeerStatus> InnerTransfer<C> {
             // Cancel idle notification. Send start and schedule a
             // stop notification.
             scopeguard::ScopeGuard::into_inner(idle_notification);
-            let _ = self
-                .notif_tx
-                .send(TransferNotification::Start { arena, job_id });
+            let _ = self.notif_tx.send(TransferNotification::Start {
+                arena,
+                job_id,
+                pathid,
+            });
             let mut stop_notification = scopeguard::guard(None, {
                 let tx = self.notif_tx.clone();
                 move |progress| {
                     let _ = tx.send(TransferNotification::Stop {
                         arena,
                         job_id,
+                        pathid,
                         status: progress.unwrap_or(JobStatus::Cancelled),
                     });
                 }
@@ -240,7 +251,7 @@ impl<C: GetPeerStatus> InnerTransfer<C> {
             // start watching out for new peer now, just before start
             let peer_status = self.peer_status.subscribe();
 
-            let progress = TxByteCountProgress::new(arena, job_id, self.notif_tx.clone());
+            let progress = TxByteCountProgress::new(arena, job_id, pathid, self.notif_tx.clone());
             let _guard = shutdown.clone().drop_guard(); // in case we're aborted
             let result = processor(progress, shutdown.clone()).await;
             log::trace!("[{arena}] Job #{job_id} finished running.");
@@ -539,10 +550,11 @@ mod tests {
         let mut fixture = Fixture::setup(1);
         let arena = Fixture::arena();
         let job_id = JobId(1);
+        let pathid = PathId(99);
 
         let status = fixture
             .processor
-            .run_processor(arena, job_id, |_progress, shutdown| async move {
+            .run_processor(arena, job_id, pathid, |_progress, shutdown| async move {
                 assert!(!shutdown.is_cancelled());
                 Ok(JobStatus::Done)
             })
@@ -550,17 +562,26 @@ mod tests {
 
         assert_eq!(JobStatus::Done, status);
         assert_eq!(
-            TransferNotification::Pending { arena, job_id },
+            TransferNotification::Pending {
+                arena,
+                job_id,
+                pathid
+            },
             fixture.next_notif().await?
         );
         assert_eq!(
-            TransferNotification::Start { arena, job_id },
+            TransferNotification::Start {
+                arena,
+                job_id,
+                pathid
+            },
             fixture.next_notif().await?
         );
         assert_eq!(
             TransferNotification::Stop {
                 arena,
                 job_id,
+                pathid,
                 status: JobStatus::Done,
             },
             fixture.next_notif().await?
@@ -575,27 +596,37 @@ mod tests {
         let mut fixture = Fixture::setup(1);
         let arena = Fixture::arena();
         let job_id = JobId(2);
+        let pathid = PathId(99);
 
         let status = fixture
             .processor
-            .run_processor(arena, job_id, |_progress, _shutdown| async {
+            .run_processor(arena, job_id, pathid, |_progress, _shutdown| async {
                 Ok(JobStatus::Abandoned("outdated"))
             })
             .await?;
 
         assert_eq!(JobStatus::Abandoned("outdated"), status);
         assert_eq!(
-            TransferNotification::Pending { arena, job_id },
+            TransferNotification::Pending {
+                arena,
+                job_id,
+                pathid
+            },
             fixture.next_notif().await?
         );
         assert_eq!(
-            TransferNotification::Start { arena, job_id },
+            TransferNotification::Start {
+                arena,
+                job_id,
+                pathid
+            },
             fixture.next_notif().await?
         );
         assert_eq!(
             TransferNotification::Stop {
                 arena,
                 job_id,
+                pathid,
                 status: JobStatus::Abandoned("outdated"),
             },
             fixture.next_notif().await?
@@ -610,27 +641,37 @@ mod tests {
         let mut fixture = Fixture::setup(1);
         let arena = Fixture::arena();
         let job_id = JobId(3);
+        let pathid = PathId(99);
 
         let status = fixture
             .processor
-            .run_processor(arena, job_id, |_progress, _shutdown| async {
+            .run_processor(arena, job_id, pathid, |_progress, _shutdown| async {
                 Err(JobError::Storage(StorageError::InvalidBlobState))
             })
             .await?;
 
         assert_eq!(JobStatus::Abandoned("invalid_blob_state"), status);
         assert_eq!(
-            TransferNotification::Pending { arena, job_id },
+            TransferNotification::Pending {
+                arena,
+                job_id,
+                pathid
+            },
             fixture.next_notif().await?
         );
         assert_eq!(
-            TransferNotification::Start { arena, job_id },
+            TransferNotification::Start {
+                arena,
+                job_id,
+                pathid
+            },
             fixture.next_notif().await?
         );
         assert_eq!(
             TransferNotification::Stop {
                 arena,
                 job_id,
+                pathid,
                 status: JobStatus::Abandoned("invalid_blob_state"),
             },
             fixture.next_notif().await?
@@ -644,6 +685,7 @@ mod tests {
     async fn run_processor_fails_with_non_retryable_errors() -> anyhow::Result<()> {
         let mut fixture = Fixture::setup(1);
         let arena = Fixture::arena();
+        let pathid = PathId(99);
 
         let cases: Vec<(JobId, fn() -> JobError)> = vec![
             (JobId(1), || JobError::InconsistentHash),
@@ -658,7 +700,7 @@ mod tests {
             let expected_msg = make_err().to_string();
             let result = fixture
                 .processor
-                .run_processor(arena, job_id, |_progress, _shutdown| async move {
+                .run_processor(arena, job_id, pathid, |_progress, _shutdown| async move {
                     Err(make_err())
                 })
                 .await;
@@ -668,17 +710,26 @@ mod tests {
             assert!(err.downcast_ref::<JobError>().is_some());
 
             assert_eq!(
-                TransferNotification::Pending { arena, job_id },
+                TransferNotification::Pending {
+                    arena,
+                    job_id,
+                    pathid
+                },
                 fixture.next_notif().await?
             );
             assert_eq!(
-                TransferNotification::Start { arena, job_id },
+                TransferNotification::Start {
+                    arena,
+                    job_id,
+                    pathid
+                },
                 fixture.next_notif().await?
             );
             assert_eq!(
                 TransferNotification::Stop {
                     arena,
                     job_id,
+                    pathid,
                     status: JobStatus::Failed,
                 },
                 fixture.next_notif().await?
@@ -694,32 +745,47 @@ mod tests {
         let mut fixture = Fixture::setup(1);
         let arena = Fixture::arena();
         let job_id = JobId(42);
+        let pathid = PathId(99);
 
         let status = fixture
             .processor
-            .run_processor(arena, job_id, |mut progress, _shutdown| async move {
-                progress.update_action(JobAction::Download);
-                progress.update(0, 100);
-                progress.update(50, 100);
-                progress.update(100, 100);
-                progress.update_action(JobAction::Verify);
-                Ok(JobStatus::Done)
-            })
+            .run_processor(
+                arena,
+                job_id,
+                pathid,
+                |mut progress, _shutdown| async move {
+                    progress.update_action(JobAction::Download);
+                    progress.update(0, 100);
+                    progress.update(50, 100);
+                    progress.update(100, 100);
+                    progress.update_action(JobAction::Verify);
+                    Ok(JobStatus::Done)
+                },
+            )
             .await?;
 
         assert_eq!(JobStatus::Done, status);
         assert_eq!(
-            TransferNotification::Pending { arena, job_id },
+            TransferNotification::Pending {
+                arena,
+                job_id,
+                pathid
+            },
             fixture.next_notif().await?
         );
         assert_eq!(
-            TransferNotification::Start { arena, job_id },
+            TransferNotification::Start {
+                arena,
+                job_id,
+                pathid
+            },
             fixture.next_notif().await?
         );
         assert_eq!(
             TransferNotification::UpdateAction {
                 arena,
                 job_id,
+                pathid,
                 action: JobAction::Download,
             },
             fixture.next_notif().await?
@@ -728,6 +794,7 @@ mod tests {
             TransferNotification::UpdateByteCount {
                 arena,
                 job_id,
+                pathid,
                 current_bytes: 0,
                 total_bytes: 100,
             },
@@ -737,6 +804,7 @@ mod tests {
             TransferNotification::UpdateByteCount {
                 arena,
                 job_id,
+                pathid,
                 current_bytes: 50,
                 total_bytes: 100,
             },
@@ -746,6 +814,7 @@ mod tests {
             TransferNotification::UpdateByteCount {
                 arena,
                 job_id,
+                pathid,
                 current_bytes: 100,
                 total_bytes: 100,
             },
@@ -755,6 +824,7 @@ mod tests {
             TransferNotification::UpdateAction {
                 arena,
                 job_id,
+                pathid,
                 action: JobAction::Verify,
             },
             fixture.next_notif().await?
@@ -763,6 +833,7 @@ mod tests {
             TransferNotification::Stop {
                 arena,
                 job_id,
+                pathid,
                 status: JobStatus::Done,
             },
             fixture.next_notif().await?
@@ -803,6 +874,7 @@ mod tests {
         let mut fixture = Fixture::setup(1);
         let arena = Fixture::arena();
         let job_id = JobId(10);
+        let pathid = PathId(99);
         let attempts = Arc::new(AtomicUsize::new(0));
         let first_result = Arc::new(first_result);
 
@@ -811,7 +883,7 @@ mod tests {
             let attempts = Arc::clone(&attempts);
             async move {
                 processor
-                    .run_processor(arena, job_id, move |_progress, _shutdown| {
+                    .run_processor(arena, job_id, pathid, move |_progress, _shutdown| {
                         let attempts = Arc::clone(&attempts);
                         let first_result = Arc::clone(&first_result);
                         async move {
@@ -827,23 +899,36 @@ mod tests {
         });
 
         assert_eq!(
-            TransferNotification::Pending { arena, job_id },
+            TransferNotification::Pending {
+                arena,
+                job_id,
+                pathid
+            },
             fixture.next_notif().await?
         );
         assert_eq!(
-            TransferNotification::Start { arena, job_id },
+            TransferNotification::Start {
+                arena,
+                job_id,
+                pathid
+            },
             fixture.next_notif().await?
         );
         assert_eq!(
             TransferNotification::Stop {
                 arena,
                 job_id,
+                pathid,
                 status: JobStatus::NoPeers,
             },
             fixture.next_notif().await?
         );
         assert_eq!(
-            TransferNotification::Pending { arena, job_id },
+            TransferNotification::Pending {
+                arena,
+                job_id,
+                pathid
+            },
             fixture.next_notif().await?
         );
 
@@ -855,13 +940,18 @@ mod tests {
         fixture.peer_status.connect(Fixture::peer_a());
 
         assert_eq!(
-            TransferNotification::Start { arena, job_id },
+            TransferNotification::Start {
+                arena,
+                job_id,
+                pathid
+            },
             fixture.next_notif().await?
         );
         assert_eq!(
             TransferNotification::Stop {
                 arena,
                 job_id,
+                pathid,
                 status: JobStatus::Done,
             },
             fixture.next_notif().await?
@@ -879,6 +969,7 @@ mod tests {
     async fn ignores_peer_disconnected_while_waiting_for_new_peer() -> anyhow::Result<()> {
         let mut fixture = Fixture::setup(1);
         let arena = Fixture::arena();
+        let pathid = PathId(99);
         let job_id = JobId(11);
         let attempts = Arc::new(AtomicUsize::new(0));
 
@@ -887,7 +978,7 @@ mod tests {
             let attempts = Arc::clone(&attempts);
             async move {
                 processor
-                    .run_processor(arena, job_id, move |_progress, _shutdown| {
+                    .run_processor(arena, job_id, pathid, move |_progress, _shutdown| {
                         let attempts = Arc::clone(&attempts);
                         async move {
                             if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
@@ -902,23 +993,36 @@ mod tests {
         });
 
         assert_eq!(
-            TransferNotification::Pending { arena, job_id },
+            TransferNotification::Pending {
+                arena,
+                job_id,
+                pathid,
+            },
             fixture.next_notif().await?
         );
         assert_eq!(
-            TransferNotification::Start { arena, job_id },
+            TransferNotification::Start {
+                arena,
+                job_id,
+                pathid,
+            },
             fixture.next_notif().await?
         );
         assert_eq!(
             TransferNotification::Stop {
                 arena,
                 job_id,
+                pathid,
                 status: JobStatus::NoPeers,
             },
             fixture.next_notif().await?
         );
         assert_eq!(
-            TransferNotification::Pending { arena, job_id },
+            TransferNotification::Pending {
+                arena,
+                job_id,
+                pathid,
+            },
             fixture.next_notif().await?
         );
 
@@ -930,13 +1034,18 @@ mod tests {
         fixture.peer_status.connect(Fixture::peer_b());
 
         assert_eq!(
-            TransferNotification::Start { arena, job_id },
+            TransferNotification::Start {
+                arena,
+                job_id,
+                pathid,
+            },
             fixture.next_notif().await?
         );
         assert_eq!(
             TransferNotification::Stop {
                 arena,
                 job_id,
+                pathid,
                 status: JobStatus::Done,
             },
             fixture.next_notif().await?
@@ -953,6 +1062,7 @@ mod tests {
     async fn retries_immediately_if_peer_connected_during_execution() -> anyhow::Result<()> {
         let mut fixture = Fixture::setup(1);
         let arena = Fixture::arena();
+        let pathid = PathId(99);
         let job_id = JobId(12);
         let attempts = Arc::new(AtomicUsize::new(0));
         let entered = Arc::new(Notify::new());
@@ -965,7 +1075,7 @@ mod tests {
             let proceed = Arc::clone(&proceed);
             async move {
                 processor
-                    .run_processor(arena, job_id, move |_progress, _shutdown| {
+                    .run_processor(arena, job_id, pathid, move |_progress, _shutdown| {
                         let attempts = Arc::clone(&attempts);
                         let entered = Arc::clone(&entered);
                         let proceed = Arc::clone(&proceed);
@@ -990,33 +1100,51 @@ mod tests {
         proceed.notify_one();
 
         assert_eq!(
-            TransferNotification::Pending { arena, job_id },
+            TransferNotification::Pending {
+                arena,
+                job_id,
+                pathid,
+            },
             fixture.next_notif().await?
         );
         assert_eq!(
-            TransferNotification::Start { arena, job_id },
+            TransferNotification::Start {
+                arena,
+                job_id,
+                pathid,
+            },
             fixture.next_notif().await?
         );
         assert_eq!(
             TransferNotification::Stop {
                 arena,
                 job_id,
+                pathid,
                 status: JobStatus::NoPeers,
             },
             fixture.next_notif().await?
         );
         assert_eq!(
-            TransferNotification::Pending { arena, job_id },
+            TransferNotification::Pending {
+                arena,
+                job_id,
+                pathid,
+            },
             fixture.next_notif().await?
         );
         assert_eq!(
-            TransferNotification::Start { arena, job_id },
+            TransferNotification::Start {
+                arena,
+                job_id,
+                pathid,
+            },
             fixture.next_notif().await?
         );
         assert_eq!(
             TransferNotification::Stop {
                 arena,
                 job_id,
+                pathid,
                 status: JobStatus::Done,
             },
             fixture.next_notif().await?
@@ -1034,6 +1162,7 @@ mod tests {
     async fn retries_multiple_times_across_connection_errors() -> anyhow::Result<()> {
         let mut fixture = Fixture::setup(1);
         let arena = Fixture::arena();
+        let pathid = PathId(99);
         let job_id = JobId(13);
         let attempts = Arc::new(AtomicUsize::new(0));
 
@@ -1042,7 +1171,7 @@ mod tests {
             let attempts = Arc::clone(&attempts);
             async move {
                 processor
-                    .run_processor(arena, job_id, move |_progress, _shutdown| {
+                    .run_processor(arena, job_id, pathid, move |_progress, _shutdown| {
                         let attempts = Arc::clone(&attempts);
                         async move {
                             match attempts.fetch_add(1, Ordering::SeqCst) {
@@ -1062,17 +1191,26 @@ mod tests {
 
         for _ in 0..4 {
             assert_eq!(
-                TransferNotification::Pending { arena, job_id },
+                TransferNotification::Pending {
+                    arena,
+                    job_id,
+                    pathid,
+                },
                 fixture.next_notif().await?
             );
             assert_eq!(
-                TransferNotification::Start { arena, job_id },
+                TransferNotification::Start {
+                    arena,
+                    job_id,
+                    pathid,
+                },
                 fixture.next_notif().await?
             );
             assert_eq!(
                 TransferNotification::Stop {
                     arena,
                     job_id,
+                    pathid,
                     status: JobStatus::NoPeers,
                 },
                 fixture.next_notif().await?
@@ -1081,17 +1219,26 @@ mod tests {
         }
 
         assert_eq!(
-            TransferNotification::Pending { arena, job_id },
+            TransferNotification::Pending {
+                arena,
+                job_id,
+                pathid,
+            },
             fixture.next_notif().await?
         );
         assert_eq!(
-            TransferNotification::Start { arena, job_id },
+            TransferNotification::Start {
+                arena,
+                job_id,
+                pathid,
+            },
             fixture.next_notif().await?
         );
         assert_eq!(
             TransferNotification::Stop {
                 arena,
                 job_id,
+                pathid,
                 status: JobStatus::Done,
             },
             fixture.next_notif().await?
@@ -1109,6 +1256,7 @@ mod tests {
     async fn retries_if_peer_status_channel_lags() -> anyhow::Result<()> {
         let mut fixture = Fixture::setup(1);
         let arena = Fixture::arena();
+        let pathid = PathId(99);
         let job_id = JobId(14);
         let attempts = Arc::new(AtomicUsize::new(0));
         let entered = Arc::new(Notify::new());
@@ -1121,7 +1269,7 @@ mod tests {
             let proceed = Arc::clone(&proceed);
             async move {
                 processor
-                    .run_processor(arena, job_id, move |_progress, _shutdown| {
+                    .run_processor(arena, job_id, pathid, move |_progress, _shutdown| {
                         let attempts = Arc::clone(&attempts);
                         let entered = Arc::clone(&entered);
                         let proceed = Arc::clone(&proceed);
@@ -1149,33 +1297,51 @@ mod tests {
         proceed.notify_one();
 
         assert_eq!(
-            TransferNotification::Pending { arena, job_id },
+            TransferNotification::Pending {
+                arena,
+                job_id,
+                pathid,
+            },
             fixture.next_notif().await?
         );
         assert_eq!(
-            TransferNotification::Start { arena, job_id },
+            TransferNotification::Start {
+                arena,
+                job_id,
+                pathid,
+            },
             fixture.next_notif().await?
         );
         assert_eq!(
             TransferNotification::Stop {
                 arena,
                 job_id,
+                pathid,
                 status: JobStatus::NoPeers,
             },
             fixture.next_notif().await?
         );
         assert_eq!(
-            TransferNotification::Pending { arena, job_id },
+            TransferNotification::Pending {
+                arena,
+                job_id,
+                pathid,
+            },
             fixture.next_notif().await?
         );
         assert_eq!(
-            TransferNotification::Start { arena, job_id },
+            TransferNotification::Start {
+                arena,
+                job_id,
+                pathid,
+            },
             fixture.next_notif().await?
         );
         assert_eq!(
             TransferNotification::Stop {
                 arena,
                 job_id,
+                pathid,
                 status: JobStatus::Done,
             },
             fixture.next_notif().await?
@@ -1193,6 +1359,7 @@ mod tests {
     async fn peer_connected_wakes_multiple_waiting_jobs() -> anyhow::Result<()> {
         let mut fixture = Fixture::setup(2);
         let arena = Fixture::arena();
+        let pathid = PathId(99);
 
         let mut handles = Vec::new();
         for id in [JobId(1), JobId(2)] {
@@ -1200,7 +1367,7 @@ mod tests {
             let attempts = Arc::new(AtomicUsize::new(0));
             handles.push(task::spawn(async move {
                 processor
-                    .run_processor(arena, id, move |_progress, _shutdown| {
+                    .run_processor(arena, id, pathid, move |_progress, _shutdown| {
                         let attempts = Arc::clone(&attempts);
                         async move {
                             if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
@@ -1253,6 +1420,7 @@ mod tests {
     async fn disabled_before_start_waits_until_enabled() -> anyhow::Result<()> {
         let mut fixture = Fixture::setup(1);
         let arena = Fixture::arena();
+        let pathid = PathId(99);
         let job_id = JobId(20);
         let attempts = Arc::new(AtomicUsize::new(0));
 
@@ -1263,7 +1431,7 @@ mod tests {
             let attempts = Arc::clone(&attempts);
             async move {
                 processor
-                    .run_processor(arena, job_id, move |_progress, _shutdown| {
+                    .run_processor(arena, job_id, pathid, move |_progress, _shutdown| {
                         let attempts = Arc::clone(&attempts);
                         async move {
                             attempts.fetch_add(1, Ordering::SeqCst);
@@ -1275,7 +1443,11 @@ mod tests {
         });
 
         assert_eq!(
-            TransferNotification::Pending { arena, job_id },
+            TransferNotification::Pending {
+                arena,
+                job_id,
+                pathid,
+            },
             fixture.next_notif().await?
         );
         fixture.assert_no_notif().await?;
@@ -1285,13 +1457,18 @@ mod tests {
         fixture.processor.set_enabled(true);
 
         assert_eq!(
-            TransferNotification::Start { arena, job_id },
+            TransferNotification::Start {
+                arena,
+                job_id,
+                pathid,
+            },
             fixture.next_notif().await?
         );
         assert_eq!(
             TransferNotification::Stop {
                 arena,
                 job_id,
+                pathid,
                 status: JobStatus::Done,
             },
             fixture.next_notif().await?
@@ -1312,6 +1489,7 @@ mod tests {
         let mut fixture = Fixture::setup(1);
         let arena = Fixture::arena();
         let job_id = JobId(21);
+        let pathid = PathId(99);
         let attempts = Arc::new(AtomicUsize::new(0));
         let cancelled_result = Arc::new(cancelled_result);
 
@@ -1320,7 +1498,7 @@ mod tests {
             let attempts = Arc::clone(&attempts);
             async move {
                 processor
-                    .run_processor(arena, job_id, move |_progress, shutdown| {
+                    .run_processor(arena, job_id, pathid, move |_progress, shutdown| {
                         let attempts = Arc::clone(&attempts);
                         let cancelled_result = Arc::clone(&cancelled_result);
                         async move {
@@ -1338,11 +1516,19 @@ mod tests {
         });
 
         assert_eq!(
-            TransferNotification::Pending { arena, job_id },
+            TransferNotification::Pending {
+                arena,
+                job_id,
+                pathid
+            },
             fixture.next_notif().await?
         );
         assert_eq!(
-            TransferNotification::Start { arena, job_id },
+            TransferNotification::Start {
+                arena,
+                job_id,
+                pathid
+            },
             fixture.next_notif().await?
         );
 
@@ -1352,12 +1538,17 @@ mod tests {
             TransferNotification::Stop {
                 arena,
                 job_id,
+                pathid,
                 status: JobStatus::Cancelled,
             },
             fixture.next_notif().await?
         );
         assert_eq!(
-            TransferNotification::Pending { arena, job_id },
+            TransferNotification::Pending {
+                arena,
+                job_id,
+                pathid
+            },
             fixture.next_notif().await?
         );
         fixture.assert_no_notif().await?;
@@ -1366,13 +1557,18 @@ mod tests {
         fixture.processor.set_enabled(true);
 
         assert_eq!(
-            TransferNotification::Start { arena, job_id },
+            TransferNotification::Start {
+                arena,
+                job_id,
+                pathid
+            },
             fixture.next_notif().await?
         );
         assert_eq!(
             TransferNotification::Stop {
                 arena,
                 job_id,
+                pathid,
                 status: JobStatus::Done,
             },
             fixture.next_notif().await?
@@ -1400,6 +1596,7 @@ mod tests {
     async fn multiple_disable_enable_cycles() -> anyhow::Result<()> {
         let mut fixture = Fixture::setup(1);
         let arena = Fixture::arena();
+        let pathid = PathId(99);
         let job_id = JobId(22);
         let attempts = Arc::new(AtomicUsize::new(0));
 
@@ -1408,7 +1605,7 @@ mod tests {
             let attempts = Arc::clone(&attempts);
             async move {
                 processor
-                    .run_processor(arena, job_id, move |_progress, shutdown| {
+                    .run_processor(arena, job_id, pathid, move |_progress, shutdown| {
                         let attempts = Arc::clone(&attempts);
                         async move {
                             if attempts.fetch_add(1, Ordering::SeqCst) < 2 {
@@ -1425,11 +1622,19 @@ mod tests {
 
         for _ in 0..2 {
             assert_eq!(
-                TransferNotification::Pending { arena, job_id },
+                TransferNotification::Pending {
+                    arena,
+                    job_id,
+                    pathid,
+                },
                 fixture.next_notif().await?
             );
             assert_eq!(
-                TransferNotification::Start { arena, job_id },
+                TransferNotification::Start {
+                    arena,
+                    job_id,
+                    pathid,
+                },
                 fixture.next_notif().await?
             );
             fixture.processor.set_enabled(false);
@@ -1437,6 +1642,7 @@ mod tests {
                 TransferNotification::Stop {
                     arena,
                     job_id,
+                    pathid,
                     status: JobStatus::Cancelled,
                 },
                 fixture.next_notif().await?
@@ -1445,17 +1651,26 @@ mod tests {
         }
 
         assert_eq!(
-            TransferNotification::Pending { arena, job_id },
+            TransferNotification::Pending {
+                arena,
+                job_id,
+                pathid,
+            },
             fixture.next_notif().await?
         );
         assert_eq!(
-            TransferNotification::Start { arena, job_id },
+            TransferNotification::Start {
+                arena,
+                job_id,
+                pathid,
+            },
             fixture.next_notif().await?
         );
         assert_eq!(
             TransferNotification::Stop {
                 arena,
                 job_id,
+                pathid,
                 status: JobStatus::Done,
             },
             fixture.next_notif().await?
@@ -1473,6 +1688,7 @@ mod tests {
     async fn redundant_set_enabled_calls_are_noops() -> anyhow::Result<()> {
         let mut fixture = Fixture::setup(1);
         let arena = Fixture::arena();
+        let pathid = PathId(99);
         let job_id = JobId(23);
         let release = Arc::new(Notify::new());
 
@@ -1481,7 +1697,7 @@ mod tests {
             let release = Arc::clone(&release);
             async move {
                 processor
-                    .run_processor(arena, job_id, move |_progress, shutdown| {
+                    .run_processor(arena, job_id, pathid, move |_progress, shutdown| {
                         let release = Arc::clone(&release);
                         async move {
                             release.notified().await;
@@ -1494,11 +1710,19 @@ mod tests {
         });
 
         assert_eq!(
-            TransferNotification::Pending { arena, job_id },
+            TransferNotification::Pending {
+                arena,
+                job_id,
+                pathid,
+            },
             fixture.next_notif().await?
         );
         assert_eq!(
-            TransferNotification::Start { arena, job_id },
+            TransferNotification::Start {
+                arena,
+                job_id,
+                pathid,
+            },
             fixture.next_notif().await?
         );
 
@@ -1512,6 +1736,7 @@ mod tests {
             TransferNotification::Stop {
                 arena,
                 job_id,
+                pathid,
                 status: JobStatus::Done,
             },
             fixture.next_notif().await?
@@ -1529,7 +1754,7 @@ mod tests {
             let processor = Arc::clone(&fixture.processor);
             async move {
                 processor
-                    .run_processor(arena, JobId(24), |_progress, _shutdown| async {
+                    .run_processor(arena, JobId(24), pathid, |_progress, _shutdown| async {
                         Ok(JobStatus::Done)
                     })
                     .await
@@ -1540,6 +1765,7 @@ mod tests {
             TransferNotification::Pending {
                 arena,
                 job_id: JobId(24),
+                pathid,
             },
             fixture.next_notif().await?
         );
@@ -1553,6 +1779,7 @@ mod tests {
             TransferNotification::Start {
                 arena,
                 job_id: JobId(24),
+                pathid,
             },
             fixture.next_notif().await?
         );
@@ -1560,6 +1787,7 @@ mod tests {
             TransferNotification::Stop {
                 arena,
                 job_id: JobId(24),
+                pathid,
                 status: JobStatus::Done,
             },
             fixture.next_notif().await?
@@ -1574,6 +1802,7 @@ mod tests {
         for iter in 0..20 {
             let mut fixture = Fixture::setup(1);
             let arena = Fixture::arena();
+            let pathid = PathId(99);
             let job1_id = JobId(iter * 2 + 1);
             let job2_id = JobId(iter * 2 + 2);
             let job2_runs = Arc::new(AtomicUsize::new(0));
@@ -1582,7 +1811,7 @@ mod tests {
                 let processor = Arc::clone(&fixture.processor);
                 async move {
                     processor
-                        .run_processor(arena, job1_id, |_progress, _shutdown| async {
+                        .run_processor(arena, job1_id, pathid, |_progress, _shutdown| async {
                             future::pending::<Result<JobStatus, JobError>>().await
                         })
                         .await
@@ -1593,6 +1822,7 @@ mod tests {
                 TransferNotification::Pending {
                     arena,
                     job_id: job1_id,
+                    pathid,
                 },
                 fixture.next_notif().await?
             );
@@ -1600,6 +1830,7 @@ mod tests {
                 TransferNotification::Start {
                     arena,
                     job_id: job1_id,
+                    pathid,
                 },
                 fixture.next_notif().await?
             );
@@ -1609,7 +1840,7 @@ mod tests {
                 let job2_runs = Arc::clone(&job2_runs);
                 async move {
                     processor
-                        .run_processor(arena, job2_id, move |_progress, _shutdown| {
+                        .run_processor(arena, job2_id, pathid, move |_progress, _shutdown| {
                             let job2_runs = Arc::clone(&job2_runs);
                             async move {
                                 job2_runs.fetch_add(1, Ordering::SeqCst);
@@ -1624,6 +1855,7 @@ mod tests {
                 TransferNotification::Pending {
                     arena,
                     job_id: job2_id,
+                    pathid,
                 },
                 fixture.next_notif().await?
             );
@@ -1643,6 +1875,7 @@ mod tests {
                 TransferNotification::Stop {
                     arena,
                     job_id: job1_id,
+                    pathid,
                     status: JobStatus::Cancelled,
                 },
                 fixture.next_notif().await?
@@ -1663,6 +1896,7 @@ mod tests {
                 TransferNotification::Start {
                     arena,
                     job_id: job2_id,
+                    pathid,
                 },
                 fixture.next_notif().await?
             );
@@ -1670,6 +1904,7 @@ mod tests {
                 TransferNotification::Stop {
                     arena,
                     job_id: job2_id,
+                    pathid,
                     status: JobStatus::Done,
                 },
                 fixture.next_notif().await?
@@ -1684,6 +1919,7 @@ mod tests {
     {
         let mut fixture = Fixture::setup(1);
         let arena = Fixture::arena();
+        let pathid = PathId(99);
         let job_id = JobId(25);
         let attempts = Arc::new(AtomicUsize::new(0));
 
@@ -1692,7 +1928,7 @@ mod tests {
             let attempts = Arc::clone(&attempts);
             async move {
                 processor
-                    .run_processor(arena, job_id, move |_progress, _shutdown| {
+                    .run_processor(arena, job_id, pathid, move |_progress, _shutdown| {
                         let attempts = Arc::clone(&attempts);
                         async move {
                             if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
@@ -1707,23 +1943,36 @@ mod tests {
         });
 
         assert_eq!(
-            TransferNotification::Pending { arena, job_id },
+            TransferNotification::Pending {
+                arena,
+                job_id,
+                pathid,
+            },
             fixture.next_notif().await?
         );
         assert_eq!(
-            TransferNotification::Start { arena, job_id },
+            TransferNotification::Start {
+                arena,
+                job_id,
+                pathid,
+            },
             fixture.next_notif().await?
         );
         assert_eq!(
             TransferNotification::Stop {
                 arena,
                 job_id,
+                pathid,
                 status: JobStatus::NoPeers,
             },
             fixture.next_notif().await?
         );
         assert_eq!(
-            TransferNotification::Pending { arena, job_id },
+            TransferNotification::Pending {
+                arena,
+                job_id,
+                pathid,
+            },
             fixture.next_notif().await?
         );
 
@@ -1739,13 +1988,18 @@ mod tests {
         fixture.processor.set_enabled(true);
 
         assert_eq!(
-            TransferNotification::Start { arena, job_id },
+            TransferNotification::Start {
+                arena,
+                job_id,
+                pathid,
+            },
             fixture.next_notif().await?
         );
         assert_eq!(
             TransferNotification::Stop {
                 arena,
                 job_id,
+                pathid,
                 status: JobStatus::Done,
             },
             fixture.next_notif().await?
@@ -1763,6 +2017,7 @@ mod tests {
     async fn running_job_completing_while_disabled_still_returns_done() -> anyhow::Result<()> {
         let mut fixture = Fixture::setup(1);
         let arena = Fixture::arena();
+        let pathid = PathId(99);
         let job_id = JobId(26);
         let release = Arc::new(Notify::new());
 
@@ -1771,7 +2026,7 @@ mod tests {
             let release = Arc::clone(&release);
             async move {
                 processor
-                    .run_processor(arena, job_id, move |_progress, shutdown| {
+                    .run_processor(arena, job_id, pathid, move |_progress, shutdown| {
                         let release = Arc::clone(&release);
                         async move {
                             shutdown.cancelled().await;
@@ -1784,11 +2039,19 @@ mod tests {
         });
 
         assert_eq!(
-            TransferNotification::Pending { arena, job_id },
+            TransferNotification::Pending {
+                arena,
+                job_id,
+                pathid,
+            },
             fixture.next_notif().await?
         );
         assert_eq!(
-            TransferNotification::Start { arena, job_id },
+            TransferNotification::Start {
+                arena,
+                job_id,
+                pathid,
+            },
             fixture.next_notif().await?
         );
 
@@ -1803,6 +2066,7 @@ mod tests {
             TransferNotification::Stop {
                 arena,
                 job_id,
+                pathid,
                 status: JobStatus::Done,
             },
             fixture.next_notif().await?
@@ -1818,6 +2082,7 @@ mod tests {
 
         let fixture = Fixture::setup(PARALLELISM as u32);
         let arena = Fixture::arena();
+        let pathid = PathId(99);
         let active = Arc::new(AtomicUsize::new(0));
         let max_active = Arc::new(AtomicUsize::new(0));
         let (started_tx, mut started_rx) = mpsc::unbounded_channel();
@@ -1832,20 +2097,25 @@ mod tests {
             let gate = Arc::clone(gate);
             handles.push(task::spawn(async move {
                 processor
-                    .run_processor(arena, JobId(idx as u64 + 1), move |_progress, _shutdown| {
-                        let active = Arc::clone(&active);
-                        let max_active = Arc::clone(&max_active);
-                        let started_tx = started_tx.clone();
-                        let gate = Arc::clone(&gate);
-                        async move {
-                            let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
-                            max_active.fetch_max(cur, Ordering::SeqCst);
-                            let _ = started_tx.send(idx);
-                            gate.notified().await;
-                            active.fetch_sub(1, Ordering::SeqCst);
-                            Ok(JobStatus::Done)
-                        }
-                    })
+                    .run_processor(
+                        arena,
+                        JobId(idx as u64 + 1),
+                        pathid,
+                        move |_progress, _shutdown| {
+                            let active = Arc::clone(&active);
+                            let max_active = Arc::clone(&max_active);
+                            let started_tx = started_tx.clone();
+                            let gate = Arc::clone(&gate);
+                            async move {
+                                let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+                                max_active.fetch_max(cur, Ordering::SeqCst);
+                                let _ = started_tx.send(idx);
+                                gate.notified().await;
+                                active.fetch_sub(1, Ordering::SeqCst);
+                                Ok(JobStatus::Done)
+                            }
+                        },
+                    )
                     .await
             }));
         }
@@ -1900,6 +2170,7 @@ mod tests {
     async fn permit_released_while_waiting_for_new_peer() -> anyhow::Result<()> {
         let mut fixture = Fixture::setup(1);
         let arena = Fixture::arena();
+        let pathid = PathId(99);
         let attempts1 = Arc::new(AtomicUsize::new(0));
 
         let handle1 = task::spawn({
@@ -1907,7 +2178,7 @@ mod tests {
             let attempts1 = Arc::clone(&attempts1);
             async move {
                 processor
-                    .run_processor(arena, JobId(1), move |_progress, _shutdown| {
+                    .run_processor(arena, JobId(1), pathid, move |_progress, _shutdown| {
                         let attempts1 = Arc::clone(&attempts1);
                         async move {
                             if attempts1.fetch_add(1, Ordering::SeqCst) == 0 {
@@ -1925,6 +2196,7 @@ mod tests {
             TransferNotification::Pending {
                 arena,
                 job_id: JobId(1),
+                pathid,
             },
             fixture.next_notif().await?
         );
@@ -1932,6 +2204,7 @@ mod tests {
             TransferNotification::Start {
                 arena,
                 job_id: JobId(1),
+                pathid,
             },
             fixture.next_notif().await?
         );
@@ -1939,6 +2212,7 @@ mod tests {
             TransferNotification::Stop {
                 arena,
                 job_id: JobId(1),
+                pathid,
                 status: JobStatus::NoPeers,
             },
             fixture.next_notif().await?
@@ -1947,6 +2221,7 @@ mod tests {
             TransferNotification::Pending {
                 arena,
                 job_id: JobId(1),
+                pathid,
             },
             fixture.next_notif().await?
         );
@@ -1955,11 +2230,12 @@ mod tests {
         // and job 1 is still waiting for a new peer.
         let status2 = time::timeout(
             Duration::from_secs(5),
-            fixture
-                .processor
-                .run_processor(arena, JobId(2), |_progress, _shutdown| async {
-                    Ok(JobStatus::Done)
-                }),
+            fixture.processor.run_processor(
+                arena,
+                JobId(2),
+                pathid,
+                |_progress, _shutdown| async { Ok(JobStatus::Done) },
+            ),
         )
         .await??;
         assert_eq!(JobStatus::Done, status2);
@@ -1968,6 +2244,7 @@ mod tests {
             TransferNotification::Pending {
                 arena,
                 job_id: JobId(2),
+                pathid,
             },
             fixture.next_notif().await?
         );
@@ -1975,6 +2252,7 @@ mod tests {
             TransferNotification::Start {
                 arena,
                 job_id: JobId(2),
+                pathid,
             },
             fixture.next_notif().await?
         );
@@ -1982,6 +2260,7 @@ mod tests {
             TransferNotification::Stop {
                 arena,
                 job_id: JobId(2),
+                pathid,
                 status: JobStatus::Done,
             },
             fixture.next_notif().await?
@@ -1997,6 +2276,7 @@ mod tests {
             TransferNotification::Start {
                 arena,
                 job_id: JobId(1),
+                pathid,
             },
             fixture.next_notif().await?
         );
@@ -2004,6 +2284,7 @@ mod tests {
             TransferNotification::Stop {
                 arena,
                 job_id: JobId(1),
+                pathid,
                 status: JobStatus::Done,
             },
             fixture.next_notif().await?
@@ -2016,6 +2297,7 @@ mod tests {
     async fn aborting_running_job_sends_cancelled_and_releases_permit() -> anyhow::Result<()> {
         let mut fixture = Fixture::setup(1);
         let arena = Fixture::arena();
+        let pathid = PathId(99);
         let barrier = Arc::new(Barrier::new(2));
 
         let handle1 = task::spawn({
@@ -2023,7 +2305,7 @@ mod tests {
             let barrier = Arc::clone(&barrier);
             async move {
                 processor
-                    .run_processor(arena, JobId(1), move |_progress, _shutdown| {
+                    .run_processor(arena, JobId(1), pathid, move |_progress, _shutdown| {
                         let barrier = Arc::clone(&barrier);
                         async move {
                             barrier.wait().await;
@@ -2039,6 +2321,7 @@ mod tests {
             TransferNotification::Pending {
                 arena,
                 job_id: JobId(1),
+                pathid,
             },
             fixture.next_notif().await?
         );
@@ -2046,6 +2329,7 @@ mod tests {
             TransferNotification::Start {
                 arena,
                 job_id: JobId(1),
+                pathid,
             },
             fixture.next_notif().await?
         );
@@ -2058,6 +2342,7 @@ mod tests {
             TransferNotification::Stop {
                 arena,
                 job_id: JobId(1),
+                pathid,
                 status: JobStatus::Cancelled,
             },
             fixture.next_notif().await?
@@ -2066,11 +2351,12 @@ mod tests {
         // Permit must have been released so job 2 can run immediately.
         let status2 = time::timeout(
             Duration::from_secs(5),
-            fixture
-                .processor
-                .run_processor(arena, JobId(2), |_progress, _shutdown| async {
-                    Ok(JobStatus::Done)
-                }),
+            fixture.processor.run_processor(
+                arena,
+                JobId(2),
+                pathid,
+                |_progress, _shutdown| async { Ok(JobStatus::Done) },
+            ),
         )
         .await??;
         assert_eq!(JobStatus::Done, status2);
@@ -2079,6 +2365,7 @@ mod tests {
             TransferNotification::Pending {
                 arena,
                 job_id: JobId(2),
+                pathid,
             },
             fixture.next_notif().await?
         );
@@ -2086,6 +2373,7 @@ mod tests {
             TransferNotification::Start {
                 arena,
                 job_id: JobId(2),
+                pathid,
             },
             fixture.next_notif().await?
         );
@@ -2093,6 +2381,7 @@ mod tests {
             TransferNotification::Stop {
                 arena,
                 job_id: JobId(2),
+                pathid,
                 status: JobStatus::Done,
             },
             fixture.next_notif().await?
@@ -2105,13 +2394,14 @@ mod tests {
     async fn aborting_disabled_job_sends_pending_and_idle() -> anyhow::Result<()> {
         let mut fixture = Fixture::setup(1);
         let arena = Fixture::arena();
+        let pathid = PathId(99);
         fixture.processor.set_enabled(false);
 
         let handle = task::spawn({
             let processor = Arc::clone(&fixture.processor);
             async move {
                 processor
-                    .run_processor(arena, JobId(1), |_progress, _shutdown| async {
+                    .run_processor(arena, JobId(1), pathid, |_progress, _shutdown| async {
                         Ok(JobStatus::Done)
                     })
                     .await
@@ -2122,6 +2412,7 @@ mod tests {
             TransferNotification::Pending {
                 arena,
                 job_id: JobId(1),
+                pathid,
             },
             fixture.next_notif().await?
         );
@@ -2134,6 +2425,7 @@ mod tests {
             TransferNotification::Idle {
                 arena,
                 job_id: JobId(1),
+                pathid,
             },
             fixture.next_notif().await?
         );
@@ -2146,6 +2438,7 @@ mod tests {
     async fn aborting_job_waiting_for_permit_sends_pending_and_idle() -> anyhow::Result<()> {
         let mut fixture = Fixture::setup(1);
         let arena = Fixture::arena();
+        let pathid = PathId(99);
         let release1 = Arc::new(Notify::new());
 
         let handle1 = task::spawn({
@@ -2153,7 +2446,7 @@ mod tests {
             let release1 = Arc::clone(&release1);
             async move {
                 processor
-                    .run_processor(arena, JobId(1), move |_progress, _shutdown| {
+                    .run_processor(arena, JobId(1), pathid, move |_progress, _shutdown| {
                         let release1 = Arc::clone(&release1);
                         async move {
                             release1.notified().await;
@@ -2168,6 +2461,7 @@ mod tests {
             TransferNotification::Pending {
                 arena,
                 job_id: JobId(1),
+                pathid,
             },
             fixture.next_notif().await?
         );
@@ -2175,6 +2469,7 @@ mod tests {
             TransferNotification::Start {
                 arena,
                 job_id: JobId(1),
+                pathid,
             },
             fixture.next_notif().await?
         );
@@ -2183,7 +2478,7 @@ mod tests {
             let processor = Arc::clone(&fixture.processor);
             async move {
                 processor
-                    .run_processor(arena, JobId(2), |_progress, _shutdown| async {
+                    .run_processor(arena, JobId(2), pathid, |_progress, _shutdown| async {
                         Ok(JobStatus::Done)
                     })
                     .await
@@ -2194,6 +2489,7 @@ mod tests {
             TransferNotification::Pending {
                 arena,
                 job_id: JobId(2),
+                pathid,
             },
             fixture.next_notif().await?
         );
@@ -2206,6 +2502,7 @@ mod tests {
             TransferNotification::Idle {
                 arena,
                 job_id: JobId(2),
+                pathid,
             },
             fixture.next_notif().await?
         );
@@ -2219,6 +2516,7 @@ mod tests {
             TransferNotification::Stop {
                 arena,
                 job_id: JobId(1),
+                pathid,
                 status: JobStatus::Done,
             },
             fixture.next_notif().await?
@@ -2233,12 +2531,13 @@ mod tests {
     {
         let mut fixture = Fixture::setup(1);
         let arena = Fixture::arena();
+        let pathid = PathId(99);
 
         let handle = task::spawn({
             let processor = Arc::clone(&fixture.processor);
             async move {
                 processor
-                    .run_processor(arena, JobId(1), |_progress, _shutdown| async {
+                    .run_processor(arena, JobId(1), pathid, |_progress, _shutdown| async {
                         Err(JobError::Household(HouseholdOperationError::NoPeers))
                     })
                     .await
@@ -2249,6 +2548,7 @@ mod tests {
             TransferNotification::Pending {
                 arena,
                 job_id: JobId(1),
+                pathid,
             },
             fixture.next_notif().await?
         );
@@ -2256,6 +2556,7 @@ mod tests {
             TransferNotification::Start {
                 arena,
                 job_id: JobId(1),
+                pathid,
             },
             fixture.next_notif().await?
         );
@@ -2263,6 +2564,7 @@ mod tests {
             TransferNotification::Stop {
                 arena,
                 job_id: JobId(1),
+                pathid,
                 status: JobStatus::NoPeers,
             },
             fixture.next_notif().await?
@@ -2271,6 +2573,7 @@ mod tests {
             TransferNotification::Pending {
                 arena,
                 job_id: JobId(1),
+                pathid,
             },
             fixture.next_notif().await?
         );
@@ -2283,6 +2586,7 @@ mod tests {
             TransferNotification::Idle {
                 arena,
                 job_id: JobId(1),
+                pathid,
             },
             fixture.next_notif().await?
         );
@@ -2298,6 +2602,7 @@ mod tests {
 
         let fixture = Fixture::setup(PARALLELISM as u32);
         let arena = Fixture::arena();
+        let pathid = PathId(99);
         let active = Arc::new(AtomicUsize::new(0));
         let max_active = Arc::new(AtomicUsize::new(0));
 
@@ -2343,7 +2648,7 @@ mod tests {
             expected_jobs.push((arena, job_id));
             handles.push(task::spawn(async move {
                 processor
-                    .run_processor(arena, job_id, move |_progress, shutdown| {
+                    .run_processor(arena, job_id, pathid, move |_progress, shutdown| {
                         let active = Arc::clone(&active);
                         let max_active = Arc::clone(&max_active);
                         let attempts = Arc::clone(&attempts);
@@ -2424,6 +2729,7 @@ mod tests {
     async fn starts_disabled_waits_until_enabled() -> anyhow::Result<()> {
         let mut fixture = Fixture::setup_with_enabled(false, 1);
         let arena = Fixture::arena();
+        let pathid = PathId(99);
         let job_id = JobId(30);
         let attempts = Arc::new(AtomicUsize::new(0));
 
@@ -2434,7 +2740,7 @@ mod tests {
             let attempts = Arc::clone(&attempts);
             async move {
                 processor
-                    .run_processor(arena, job_id, move |_progress, _shutdown| {
+                    .run_processor(arena, job_id, pathid, move |_progress, _shutdown| {
                         let attempts = Arc::clone(&attempts);
                         async move {
                             attempts.fetch_add(1, Ordering::SeqCst);
@@ -2446,7 +2752,11 @@ mod tests {
         });
 
         assert_eq!(
-            TransferNotification::Pending { arena, job_id },
+            TransferNotification::Pending {
+                arena,
+                job_id,
+                pathid,
+            },
             fixture.next_notif().await?
         );
         fixture.assert_no_notif().await?;
@@ -2457,13 +2767,18 @@ mod tests {
         assert!(fixture.processor.is_enabled());
 
         assert_eq!(
-            TransferNotification::Start { arena, job_id },
+            TransferNotification::Start {
+                arena,
+                job_id,
+                pathid,
+            },
             fixture.next_notif().await?
         );
         assert_eq!(
             TransferNotification::Stop {
                 arena,
                 job_id,
+                pathid,
                 status: JobStatus::Done,
             },
             fixture.next_notif().await?
@@ -2482,6 +2797,7 @@ mod tests {
     async fn zero_parallelism_never_starts_jobs() -> anyhow::Result<()> {
         let mut fixture = Fixture::setup(0);
         let arena = Fixture::arena();
+        let pathid = PathId(99);
         let job_id = JobId(31);
         let attempts = Arc::new(AtomicUsize::new(0));
 
@@ -2490,7 +2806,7 @@ mod tests {
             let attempts = Arc::clone(&attempts);
             async move {
                 processor
-                    .run_processor(arena, job_id, move |_progress, _shutdown| {
+                    .run_processor(arena, job_id, pathid, move |_progress, _shutdown| {
                         let attempts = Arc::clone(&attempts);
                         async move {
                             attempts.fetch_add(1, Ordering::SeqCst);
@@ -2502,7 +2818,11 @@ mod tests {
         });
 
         assert_eq!(
-            TransferNotification::Pending { arena, job_id },
+            TransferNotification::Pending {
+                arena,
+                job_id,
+                pathid,
+            },
             fixture.next_notif().await?
         );
         fixture.assert_no_notif().await?;
@@ -2513,7 +2833,11 @@ mod tests {
         let join_err = handle.await.expect_err("expected task cancellation");
         assert!(join_err.is_cancelled());
         assert_eq!(
-            TransferNotification::Idle { arena, job_id },
+            TransferNotification::Idle {
+                arena,
+                job_id,
+                pathid,
+            },
             fixture.next_notif().await?
         );
         fixture.assert_no_notif().await?;
@@ -2527,11 +2851,12 @@ mod tests {
         let mut fixture = Fixture::setup(1);
         let arena = Fixture::arena();
         let job_id = JobId(32);
+        let pathid = PathId(99);
         let attempts = Arc::new(AtomicUsize::new(0));
 
         let status = fixture
             .processor
-            .run_processor(arena, job_id, {
+            .run_processor(arena, job_id, pathid, {
                 let attempts = Arc::clone(&attempts);
                 move |_progress, shutdown| {
                     let attempts = Arc::clone(&attempts);
@@ -2548,17 +2873,26 @@ mod tests {
         assert_eq!(JobStatus::Cancelled, status);
         assert_eq!(1, attempts.load(Ordering::SeqCst));
         assert_eq!(
-            TransferNotification::Pending { arena, job_id },
+            TransferNotification::Pending {
+                arena,
+                job_id,
+                pathid
+            },
             fixture.next_notif().await?
         );
         assert_eq!(
-            TransferNotification::Start { arena, job_id },
+            TransferNotification::Start {
+                arena,
+                job_id,
+                pathid
+            },
             fixture.next_notif().await?
         );
         assert_eq!(
             TransferNotification::Stop {
                 arena,
                 job_id,
+                pathid,
                 status: JobStatus::Cancelled,
             },
             fixture.next_notif().await?
@@ -2582,6 +2916,7 @@ mod tests {
     async fn aborting_running_job_cancels_shutdown_token() -> anyhow::Result<()> {
         let mut fixture = Fixture::setup(1);
         let arena = Fixture::arena();
+        let pathid = PathId(99);
         let job_id = JobId(34);
         let (token_tx, token_rx) = oneshot::channel();
         let token_tx = Arc::new(Mutex::new(Some(token_tx)));
@@ -2591,7 +2926,7 @@ mod tests {
             let token_tx = Arc::clone(&token_tx);
             async move {
                 processor
-                    .run_processor(arena, job_id, move |_progress, shutdown| {
+                    .run_processor(arena, job_id, pathid, move |_progress, shutdown| {
                         let token_tx = Arc::clone(&token_tx);
                         async move {
                             if let Some(tx) = token_tx.lock().unwrap().take() {
@@ -2607,11 +2942,19 @@ mod tests {
         let shutdown = time::timeout(Duration::from_secs(5), token_rx).await??;
         assert!(!shutdown.is_cancelled());
         assert_eq!(
-            TransferNotification::Pending { arena, job_id },
+            TransferNotification::Pending {
+                arena,
+                job_id,
+                pathid,
+            },
             fixture.next_notif().await?
         );
         assert_eq!(
-            TransferNotification::Start { arena, job_id },
+            TransferNotification::Start {
+                arena,
+                job_id,
+                pathid,
+            },
             fixture.next_notif().await?
         );
 
@@ -2624,6 +2967,7 @@ mod tests {
             TransferNotification::Stop {
                 arena,
                 job_id,
+                pathid,
                 status: JobStatus::Cancelled,
             },
             fixture.next_notif().await?
@@ -2636,6 +2980,7 @@ mod tests {
     async fn aborting_one_running_job_does_not_cancel_other_running_job() -> anyhow::Result<()> {
         let fixture = Fixture::setup(2);
         let arena = Fixture::arena();
+        let pathid = PathId(99);
         let started = Arc::new(Barrier::new(3));
         let release2 = Arc::new(Notify::new());
 
@@ -2644,7 +2989,7 @@ mod tests {
             let started = Arc::clone(&started);
             async move {
                 processor
-                    .run_processor(arena, JobId(35), move |_progress, _shutdown| {
+                    .run_processor(arena, JobId(35), pathid, move |_progress, _shutdown| {
                         let started = Arc::clone(&started);
                         async move {
                             started.wait().await;
@@ -2661,7 +3006,7 @@ mod tests {
             let release2 = Arc::clone(&release2);
             async move {
                 processor
-                    .run_processor(arena, JobId(36), move |_progress, shutdown| {
+                    .run_processor(arena, JobId(36), pathid, move |_progress, shutdown| {
                         let started = Arc::clone(&started);
                         let release2 = Arc::clone(&release2);
                         async move {
@@ -2694,6 +3039,7 @@ mod tests {
     async fn rapid_disable_enable_cancels_running_job() -> anyhow::Result<()> {
         let mut fixture = Fixture::setup(1);
         let arena = Fixture::arena();
+        let pathid = PathId(99);
         let job_id = JobId(37);
         let attempts = Arc::new(AtomicUsize::new(0));
         let entered = Arc::new(Notify::new());
@@ -2704,7 +3050,7 @@ mod tests {
             let entered = Arc::clone(&entered);
             async move {
                 processor
-                    .run_processor(arena, job_id, move |_progress, shutdown| {
+                    .run_processor(arena, job_id, pathid, move |_progress, shutdown| {
                         let attempts = Arc::clone(&attempts);
                         let entered = Arc::clone(&entered);
                         async move {
@@ -2735,33 +3081,51 @@ mod tests {
         );
         assert_eq!(2, attempts.load(Ordering::SeqCst));
         assert_eq!(
-            TransferNotification::Pending { arena, job_id },
+            TransferNotification::Pending {
+                arena,
+                job_id,
+                pathid,
+            },
             fixture.next_notif().await?
         );
         assert_eq!(
-            TransferNotification::Start { arena, job_id },
+            TransferNotification::Start {
+                arena,
+                job_id,
+                pathid,
+            },
             fixture.next_notif().await?
         );
         assert_eq!(
             TransferNotification::Stop {
                 arena,
                 job_id,
+                pathid,
                 status: JobStatus::Cancelled,
             },
             fixture.next_notif().await?
         );
         assert_eq!(
-            TransferNotification::Pending { arena, job_id },
+            TransferNotification::Pending {
+                arena,
+                job_id,
+                pathid,
+            },
             fixture.next_notif().await?
         );
         assert_eq!(
-            TransferNotification::Start { arena, job_id },
+            TransferNotification::Start {
+                arena,
+                job_id,
+                pathid,
+            },
             fixture.next_notif().await?
         );
         assert_eq!(
             TransferNotification::Stop {
                 arena,
                 job_id,
+                pathid,
                 status: JobStatus::Done,
             },
             fixture.next_notif().await?
@@ -2774,6 +3138,7 @@ mod tests {
     async fn closed_peer_status_channel_waits_until_aborted() -> anyhow::Result<()> {
         let mut fixture = Fixture::setup(1);
         let arena = Fixture::arena();
+        let pathid = PathId(99);
         let job_id = JobId(38);
         let attempts = Arc::new(AtomicUsize::new(0));
 
@@ -2784,7 +3149,7 @@ mod tests {
             let attempts = Arc::clone(&attempts);
             async move {
                 processor
-                    .run_processor(arena, job_id, move |_progress, _shutdown| {
+                    .run_processor(arena, job_id, pathid, move |_progress, _shutdown| {
                         let attempts = Arc::clone(&attempts);
                         async move {
                             attempts.fetch_add(1, Ordering::SeqCst);
@@ -2796,23 +3161,36 @@ mod tests {
         });
 
         assert_eq!(
-            TransferNotification::Pending { arena, job_id },
+            TransferNotification::Pending {
+                arena,
+                job_id,
+                pathid,
+            },
             fixture.next_notif().await?
         );
         assert_eq!(
-            TransferNotification::Start { arena, job_id },
+            TransferNotification::Start {
+                arena,
+                job_id,
+                pathid,
+            },
             fixture.next_notif().await?
         );
         assert_eq!(
             TransferNotification::Stop {
                 arena,
                 job_id,
+                pathid,
                 status: JobStatus::NoPeers,
             },
             fixture.next_notif().await?
         );
         assert_eq!(
-            TransferNotification::Pending { arena, job_id },
+            TransferNotification::Pending {
+                arena,
+                job_id,
+                pathid,
+            },
             fixture.next_notif().await?
         );
         fixture.assert_no_notif().await?;
@@ -2823,7 +3201,11 @@ mod tests {
         let join_err = handle.await.expect_err("expected task cancellation");
         assert!(join_err.is_cancelled());
         assert_eq!(
-            TransferNotification::Idle { arena, job_id },
+            TransferNotification::Idle {
+                arena,
+                job_id,
+                pathid,
+            },
             fixture.next_notif().await?
         );
         fixture.assert_no_notif().await?;
@@ -2836,6 +3218,7 @@ mod tests {
     -> anyhow::Result<()> {
         let mut fixture = Fixture::setup(1);
         let arena = Fixture::arena();
+        let pathid = PathId(99);
         let job_id = JobId(39);
 
         // Hold the sole permit so the job stays pending waiting for a permit.
@@ -2846,7 +3229,7 @@ mod tests {
             let processor = Arc::clone(&fixture.processor);
             async move {
                 processor
-                    .run_processor(arena, job_id, |_progress, _shutdown| async {
+                    .run_processor(arena, job_id, pathid, |_progress, _shutdown| async {
                         Ok(JobStatus::Done)
                     })
                     .await
@@ -2854,7 +3237,11 @@ mod tests {
         });
 
         assert_eq!(
-            TransferNotification::Pending { arena, job_id },
+            TransferNotification::Pending {
+                arena,
+                job_id,
+                pathid,
+            },
             fixture.next_notif().await?
         );
         task::yield_now().await;
@@ -2869,7 +3256,11 @@ mod tests {
         assert!(join_err.is_cancelled());
 
         assert_eq!(
-            TransferNotification::Idle { arena, job_id },
+            TransferNotification::Idle {
+                arena,
+                job_id,
+                pathid,
+            },
             fixture.next_notif().await?
         );
         fixture.assert_no_notif().await?;
@@ -2881,13 +3272,14 @@ mod tests {
     async fn aborting_job_waiting_after_disable_sends_pending_and_idle() -> anyhow::Result<()> {
         let mut fixture = Fixture::setup(1);
         let arena = Fixture::arena();
+        let pathid = PathId(99);
         let job_id = JobId(40);
 
         let handle = task::spawn({
             let processor = Arc::clone(&fixture.processor);
             async move {
                 processor
-                    .run_processor(arena, job_id, |_progress, shutdown| async move {
+                    .run_processor(arena, job_id, pathid, |_progress, shutdown| async move {
                         shutdown.cancelled().await;
                         Err(JobError::Cancelled)
                     })
@@ -2896,11 +3288,19 @@ mod tests {
         });
 
         assert_eq!(
-            TransferNotification::Pending { arena, job_id },
+            TransferNotification::Pending {
+                arena,
+                job_id,
+                pathid,
+            },
             fixture.next_notif().await?
         );
         assert_eq!(
-            TransferNotification::Start { arena, job_id },
+            TransferNotification::Start {
+                arena,
+                job_id,
+                pathid,
+            },
             fixture.next_notif().await?
         );
 
@@ -2909,12 +3309,17 @@ mod tests {
             TransferNotification::Stop {
                 arena,
                 job_id,
+                pathid,
                 status: JobStatus::Cancelled,
             },
             fixture.next_notif().await?
         );
         assert_eq!(
-            TransferNotification::Pending { arena, job_id },
+            TransferNotification::Pending {
+                arena,
+                job_id,
+                pathid,
+            },
             fixture.next_notif().await?
         );
         fixture.assert_no_notif().await?;
@@ -2923,7 +3328,11 @@ mod tests {
         let join_err = handle.await.expect_err("expected task cancellation");
         assert!(join_err.is_cancelled());
         assert_eq!(
-            TransferNotification::Idle { arena, job_id },
+            TransferNotification::Idle {
+                arena,
+                job_id,
+                pathid,
+            },
             fixture.next_notif().await?
         );
         fixture.assert_no_notif().await?;
@@ -2936,13 +3345,14 @@ mod tests {
     -> anyhow::Result<()> {
         let mut fixture = Fixture::setup(1);
         let arena = Fixture::arena();
+        let pathid = PathId(99);
         let job_id = JobId(41);
 
         let handle = task::spawn({
             let processor = Arc::clone(&fixture.processor);
             async move {
                 processor
-                    .run_processor(arena, job_id, |_progress, _shutdown| async {
+                    .run_processor(arena, job_id, pathid, |_progress, _shutdown| async {
                         Err(JobError::Household(HouseholdOperationError::NoPeers))
                     })
                     .await
@@ -2950,23 +3360,36 @@ mod tests {
         });
 
         assert_eq!(
-            TransferNotification::Pending { arena, job_id },
+            TransferNotification::Pending {
+                arena,
+                job_id,
+                pathid,
+            },
             fixture.next_notif().await?
         );
         assert_eq!(
-            TransferNotification::Start { arena, job_id },
+            TransferNotification::Start {
+                arena,
+                job_id,
+                pathid,
+            },
             fixture.next_notif().await?
         );
         assert_eq!(
             TransferNotification::Stop {
                 arena,
                 job_id,
+                pathid,
                 status: JobStatus::NoPeers,
             },
             fixture.next_notif().await?
         );
         assert_eq!(
-            TransferNotification::Pending { arena, job_id },
+            TransferNotification::Pending {
+                arena,
+                job_id,
+                pathid,
+            },
             fixture.next_notif().await?
         );
 
@@ -2982,7 +3405,11 @@ mod tests {
         assert!(join_err.is_cancelled());
 
         assert_eq!(
-            TransferNotification::Idle { arena, job_id },
+            TransferNotification::Idle {
+                arena,
+                job_id,
+                pathid,
+            },
             fixture.next_notif().await?
         );
         fixture.assert_no_notif().await?;
@@ -2995,13 +3422,14 @@ mod tests {
     -> anyhow::Result<()> {
         let mut fixture = Fixture::setup(1);
         let arena = Fixture::arena();
+        let pathid = PathId(99);
         let job_id = JobId(42);
 
         let handle = task::spawn({
             let processor = Arc::clone(&fixture.processor);
             async move {
                 processor
-                    .run_processor(arena, job_id, |_progress, shutdown| async move {
+                    .run_processor(arena, job_id, pathid, |_progress, shutdown| async move {
                         shutdown.cancelled().await;
                         Err(JobError::Cancelled)
                     })
@@ -3010,11 +3438,19 @@ mod tests {
         });
 
         assert_eq!(
-            TransferNotification::Pending { arena, job_id },
+            TransferNotification::Pending {
+                arena,
+                job_id,
+                pathid,
+            },
             fixture.next_notif().await?
         );
         assert_eq!(
-            TransferNotification::Start { arena, job_id },
+            TransferNotification::Start {
+                arena,
+                job_id,
+                pathid,
+            },
             fixture.next_notif().await?
         );
 
@@ -3023,12 +3459,17 @@ mod tests {
             TransferNotification::Stop {
                 arena,
                 job_id,
+                pathid,
                 status: JobStatus::Cancelled,
             },
             fixture.next_notif().await?
         );
         assert_eq!(
-            TransferNotification::Pending { arena, job_id },
+            TransferNotification::Pending {
+                arena,
+                job_id,
+                pathid,
+            },
             fixture.next_notif().await?
         );
 
@@ -3044,7 +3485,11 @@ mod tests {
         assert!(join_err.is_cancelled());
 
         assert_eq!(
-            TransferNotification::Idle { arena, job_id },
+            TransferNotification::Idle {
+                arena,
+                job_id,
+                pathid,
+            },
             fixture.next_notif().await?
         );
         fixture.assert_no_notif().await?;
@@ -3056,13 +3501,14 @@ mod tests {
     async fn closing_limiter_abandons_pending_job_with_idle() -> anyhow::Result<()> {
         let mut fixture = Fixture::setup(0);
         let arena = Fixture::arena();
+        let pathid = PathId(99);
         let job_id = JobId(43);
 
         let handle = task::spawn({
             let processor = Arc::clone(&fixture.processor);
             async move {
                 processor
-                    .run_processor(arena, job_id, |_progress, _shutdown| async {
+                    .run_processor(arena, job_id, pathid, |_progress, _shutdown| async {
                         Ok(JobStatus::Done)
                     })
                     .await
@@ -3070,7 +3516,11 @@ mod tests {
         });
 
         assert_eq!(
-            TransferNotification::Pending { arena, job_id },
+            TransferNotification::Pending {
+                arena,
+                job_id,
+                pathid,
+            },
             fixture.next_notif().await?
         );
         task::yield_now().await;
@@ -3081,7 +3531,11 @@ mod tests {
         assert!(res.is_err());
 
         assert_eq!(
-            TransferNotification::Idle { arena, job_id },
+            TransferNotification::Idle {
+                arena,
+                job_id,
+                pathid,
+            },
             fixture.next_notif().await?
         );
         fixture.assert_no_notif().await?;
@@ -3097,6 +3551,7 @@ mod tests {
 
         let fixture = Fixture::setup(PARALLELISM as u32);
         let arena = Fixture::arena();
+        let pathid = PathId(99);
 
         let collector_stop = CancellationToken::new();
         let collector = task::spawn({
@@ -3135,7 +3590,7 @@ mod tests {
             let job_id = JobId(idx as u64 + 1);
             handles.push(task::spawn(async move {
                 processor
-                    .run_processor(arena, job_id, move |_progress, shutdown| {
+                    .run_processor(arena, job_id, pathid, move |_progress, shutdown| {
                         let attempts = Arc::clone(&attempts);
                         async move {
                             match attempts.fetch_add(1, Ordering::SeqCst) {

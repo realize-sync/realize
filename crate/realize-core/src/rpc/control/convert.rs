@@ -54,6 +54,7 @@ pub(crate) fn fill_notification(
     mut dest: transfer_notification::Builder<'_>,
 ) {
     dest.set_arena(source.arena().as_str());
+    dest.set_path_id(source.pathid().as_u64());
     dest.set_job_id(source.job_id().as_u64());
     match source {
         TransferNotification::Pending { .. } => {
@@ -301,8 +302,10 @@ mod tests {
                 TransferNotification::Pending {
                     arena: Arena::from("arena1"),
                     job_id: JobId(0),
+                    pathid: PathId(0),
                 },
                 "arena1",
+                0,
                 0,
                 "pending",
             ),
@@ -310,23 +313,27 @@ mod tests {
                 TransferNotification::Idle {
                     arena: Arena::from("arena2"),
                     job_id: JobId(42),
+                    pathid: PathId(123),
                 },
                 "arena2",
                 42,
+                123,
                 "idle",
             ),
             (
                 TransferNotification::Start {
                     arena: Arena::from("arena3"),
                     job_id: JobId(u64::MAX),
+                    pathid: PathId(u64::MAX),
                 },
                 "arena3",
+                u64::MAX,
                 u64::MAX,
                 "start",
             ),
         ];
 
-        for (notif, expected_arena, expected_job_id, expected_variant) in cases {
+        for (notif, expected_arena, expected_job_id, expected_path_id, expected_variant) in cases {
             let mut message = capnp::message::Builder::new_default();
             let builder = message.init_root::<transfer_notification::Builder>();
 
@@ -335,6 +342,7 @@ mod tests {
             let reader = message.get_root_as_reader::<transfer_notification::Reader>()?;
             assert_eq!(reader.get_arena()?.to_str()?, expected_arena);
             assert_eq!(reader.get_job_id(), expected_job_id);
+            assert_eq!(reader.get_path_id(), expected_path_id);
             let actual_variant = match reader.which()? {
                 transfer_notification::Which::Pending(()) => "pending",
                 transfer_notification::Which::Idle(()) => "idle",
@@ -361,6 +369,7 @@ mod tests {
             let notif = TransferNotification::Stop {
                 arena: Arena::from("arena1"),
                 job_id: JobId(100 + i as u64),
+                pathid: PathId(200 + i as u64),
                 status: status.clone(),
             };
             let mut message = capnp::message::Builder::new_default();
@@ -371,6 +380,7 @@ mod tests {
             let reader = message.get_root_as_reader::<transfer_notification::Reader>()?;
             assert_eq!(reader.get_arena()?.to_str()?, "arena1");
             assert_eq!(reader.get_job_id(), 100 + i as u64);
+            assert_eq!(reader.get_path_id(), 200 + i as u64);
             match reader.which()? {
                 transfer_notification::Which::Stop(stop) => {
                     let status_reader = stop?.get_status()?;
@@ -408,6 +418,7 @@ mod tests {
             let notif = TransferNotification::UpdateAction {
                 arena: Arena::from("arena1"),
                 job_id: JobId(7),
+                pathid: PathId(70),
                 action,
             };
             let mut message = capnp::message::Builder::new_default();
@@ -418,6 +429,7 @@ mod tests {
             let reader = message.get_root_as_reader::<transfer_notification::Reader>()?;
             assert_eq!(reader.get_arena()?.to_str()?, "arena1");
             assert_eq!(reader.get_job_id(), 7);
+            assert_eq!(reader.get_path_id(), 70);
             match reader.which()? {
                 transfer_notification::Which::UpdateAction(update) => {
                     assert_eq!(update?.get_action()?, expected_action);
@@ -437,6 +449,7 @@ mod tests {
             let notif = TransferNotification::UpdateByteCount {
                 arena: Arena::from("arena1"),
                 job_id: JobId(9),
+                pathid: PathId(90),
                 current_bytes,
                 total_bytes,
             };
@@ -448,6 +461,7 @@ mod tests {
             let reader = message.get_root_as_reader::<transfer_notification::Reader>()?;
             assert_eq!(reader.get_arena()?.to_str()?, "arena1");
             assert_eq!(reader.get_job_id(), 9);
+            assert_eq!(reader.get_path_id(), 90);
             match reader.which()? {
                 transfer_notification::Which::UpdateByteCount(update) => {
                     let update = update?;

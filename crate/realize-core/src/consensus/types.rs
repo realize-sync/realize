@@ -1,4 +1,4 @@
-use realize_storage::{JobId, JobStatus};
+use realize_storage::{JobId, JobStatus, PathId};
 use realize_types::Arena;
 
 /// States of jobs handled by [Transfer].
@@ -37,13 +37,25 @@ pub enum TransferState {
 #[derive(Debug, Clone, PartialEq)]
 pub enum TransferNotification {
     /// Report a new job, in [TransferState::Pending] state.
-    Pending { arena: Arena, job_id: JobId },
+    Pending {
+        arena: Arena,
+        job_id: JobId,
+        pathid: PathId,
+    },
 
     /// Report a new job, in [TransferState::Idle] state.
-    Idle { arena: Arena, job_id: JobId },
+    Idle {
+        arena: Arena,
+        job_id: JobId,
+        pathid: PathId,
+    },
 
     /// Start processing a pending job, entering the [TransferState::Running] state.
-    Start { arena: Arena, job_id: JobId },
+    Start {
+        arena: Arena,
+        job_id: JobId,
+        pathid: PathId,
+    },
 
     /// Stop processing the job, entering the [TransferState::Idle].
     ///
@@ -51,6 +63,7 @@ pub enum TransferNotification {
     Stop {
         arena: Arena,
         job_id: JobId,
+        pathid: PathId,
         status: JobStatus,
     },
 
@@ -63,6 +76,7 @@ pub enum TransferNotification {
     UpdateAction {
         arena: Arena,
         job_id: JobId,
+        pathid: PathId,
         action: JobAction,
     },
 
@@ -73,6 +87,7 @@ pub enum TransferNotification {
     UpdateByteCount {
         arena: Arena,
         job_id: JobId,
+        pathid: PathId,
 
         /// Current number of bytes.
         ///
@@ -113,6 +128,16 @@ impl TransferNotification {
             TransferNotification::Stop { job_id, .. } => *job_id,
             TransferNotification::UpdateByteCount { job_id, .. } => *job_id,
             TransferNotification::UpdateAction { job_id, .. } => *job_id,
+        }
+    }
+    pub fn pathid(&self) -> PathId {
+        match self {
+            TransferNotification::Pending { pathid, .. } => *pathid,
+            TransferNotification::Idle { pathid, .. } => *pathid,
+            TransferNotification::Start { pathid, .. } => *pathid,
+            TransferNotification::Stop { pathid, .. } => *pathid,
+            TransferNotification::UpdateByteCount { pathid, .. } => *pathid,
+            TransferNotification::UpdateAction { pathid, .. } => *pathid,
         }
     }
 }

@@ -65,6 +65,7 @@ interface Transfer {
 struct TransferNotification {
   arena @0: Text;
   jobId @1: UInt64;
+  pathId @8: UInt64;
 
   union {
     pending @2: Void;

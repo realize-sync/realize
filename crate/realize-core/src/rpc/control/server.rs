@@ -1790,6 +1790,8 @@ mod tests {
         let arena2 = Arena::from("arena2");
         let job1 = JobId(1);
         let job2 = JobId(2);
+        let path1 = PathId(10);
+        let path2 = PathId(20);
 
         local
             .run_until(async move {
@@ -1800,10 +1802,12 @@ mod tests {
                 tx.send(TransferNotification::Pending {
                     arena: arena1,
                     job_id: job1,
+                    pathid: path1,
                 })?;
                 tx.send(TransferNotification::Pending {
                     arena: arena2,
                     job_id: job2,
+                    pathid: path2,
                 })?;
                 tokio::task::yield_now().await;
                 assert_eq!(states.get(arena1, job1), TransferState::Pending);
@@ -1814,6 +1818,7 @@ mod tests {
                 tx.send(TransferNotification::Start {
                     arena: arena1,
                     job_id: job1,
+                    pathid: path1,
                 })?;
                 tokio::task::yield_now().await;
                 assert_eq!(states.get(arena1, job1), TransferState::Running);
@@ -1821,11 +1826,13 @@ mod tests {
                 tx.send(TransferNotification::UpdateAction {
                     arena: arena1,
                     job_id: job1,
+                    pathid: path1,
                     action: JobAction::Download,
                 })?;
                 tx.send(TransferNotification::UpdateByteCount {
                     arena: arena1,
                     job_id: job1,
+                    pathid: path1,
                     current_bytes: 50,
                     total_bytes: 100,
                 })?;
@@ -1836,6 +1843,7 @@ mod tests {
                 tx.send(TransferNotification::Stop {
                     arena: arena1,
                     job_id: job1,
+                    pathid: path1,
                     status: JobStatus::Failed,
                 })?;
                 tokio::task::yield_now().await;
@@ -1846,6 +1854,7 @@ mod tests {
                 tx.send(TransferNotification::Pending {
                     arena: arena1,
                     job_id: job1,
+                    pathid: path1,
                 })?;
                 tokio::task::yield_now().await;
                 assert_eq!(states.get(arena1, job1), TransferState::Pending);
@@ -1854,6 +1863,7 @@ mod tests {
                 tx.send(TransferNotification::Idle {
                     arena: arena1,
                     job_id: job1,
+                    pathid: path1,
                 })?;
                 tokio::task::yield_now().await;
                 assert_eq!(states.get(arena1, job1), TransferState::Idle);
@@ -1863,6 +1873,7 @@ mod tests {
                 tx.send(TransferNotification::Idle {
                     arena: arena2,
                     job_id: job2,
+                    pathid: path2,
                 })?;
                 tokio::task::yield_now().await;
                 assert_eq!(states.get(arena2, job2), TransferState::Idle);
@@ -1892,6 +1903,7 @@ mod tests {
             tx.send(TransferNotification::Pending {
                 arena,
                 job_id: JobId(i),
+                pathid: PathId(i),
             })?;
         }
 
@@ -1902,6 +1914,7 @@ mod tests {
                 tx.send(TransferNotification::Start {
                     arena,
                     job_id: JobId(5),
+                    pathid: PathId(5),
                 })?;
                 tokio::task::yield_now().await;
 
@@ -1989,6 +2002,7 @@ mod tests {
                 tx.send(TransferNotification::Pending {
                     arena: job1.arena,
                     job_id: job1.jobid,
+                    pathid: job1.pathid,
                 })?;
                 tokio::task::yield_now().await;
 
@@ -2009,10 +2023,12 @@ mod tests {
                 tx.send(TransferNotification::Start {
                     arena: job1.arena,
                     job_id: job1.jobid,
+                    pathid: job1.pathid,
                 })?;
                 tx.send(TransferNotification::Pending {
                     arena: job2.arena,
                     job_id: job2.jobid,
+                    pathid: job2.pathid,
                 })?;
                 tokio::task::yield_now().await;
 
@@ -2037,11 +2053,13 @@ mod tests {
                 tx.send(TransferNotification::Stop {
                     arena: job1.arena,
                     job_id: job1.jobid,
+                    pathid: job1.pathid,
                     status: JobStatus::Failed,
                 })?;
                 tx.send(TransferNotification::Idle {
                     arena: job2.arena,
                     job_id: job2.jobid,
+                    pathid: job2.pathid,
                 })?;
                 tokio::task::yield_now().await;
 
@@ -2217,6 +2235,7 @@ mod tests {
             &self,
             _arena: Arena,
             _job_id: JobId,
+            _pathid: PathId,
             _job: Job,
         ) -> Result<JobStatus, anyhow::Error> {
             Ok(JobStatus::Failed)
