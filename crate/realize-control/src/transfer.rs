@@ -5,8 +5,10 @@ use anyhow::Result;
 use capnp::capability::Promise;
 use console::StyledObject;
 use core::fmt;
+use indicatif::style::ProgressTracker;
 use indicatif::{
-    BinaryBytes, HumanDuration, MultiProgress, ProgressBar, ProgressDrawTarget, ProgressStyle,
+    BinaryBytes, HumanDuration, MultiProgress, ProgressBar, ProgressDrawTarget, ProgressState,
+    ProgressStyle,
 };
 use realize_core::rpc::control::control_capnp::job_status;
 use realize_core::rpc::control::control_capnp::transfer;
@@ -17,7 +19,7 @@ use std::cell::RefCell;
 use std::cmp;
 use std::collections::BTreeMap;
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
 pub(crate) mod cmd;
@@ -67,25 +69,30 @@ impl TransferJobStatus {
         }
     }
 
-    fn bar_style(&self, with_bytes: bool) -> ProgressStyle {
-        ProgressStyle::with_template(match (self, with_bytes) {
+    fn bar_style(&self, with_bytes: bool, retry: TransferRetry) -> ProgressStyle {
+        let style = ProgressStyle::with_template(match (self, with_bytes) {
             (TransferJobStatus::Pending | TransferJobStatus::Download, false) => {
                 "{prefix:>12.cyan.bold} {wide_msg}"
             }
-            (TransferJobStatus::Failed, false) => "{prefix:>12.yellow.bold} {wide_msg}",
+            (TransferJobStatus::Failed, false) => "{prefix:>12.yellow.bold} {retry}{wide_msg}",
             (TransferJobStatus::Cancelled, false) => "{prefix:>12.red.bold} {wide_msg}",
             (TransferJobStatus::Pending | TransferJobStatus::Download, true) => {
                 "{prefix:>12.cyan.bold} {percent:>3}% ({bytes}/{total_bytes}) {wide_msg}"
             }
             (TransferJobStatus::Failed, true) => {
-                "{prefix:>12.yellow.bold} {percent:>3}% ({bytes}/{total_bytes}) {wide_msg}"
+                "{prefix:>12.yellow.bold} {percent:>3}% ({bytes}/{total_bytes}) {retry}{wide_msg}"
             }
             (TransferJobStatus::Cancelled, true) => {
                 "{prefix:>12.red.bold} {percent:>3}% ({bytes}/{total_bytes}) {wide_msg}"
             }
         })
         .unwrap() // template strings are static and valid
-        .progress_chars("=> ")
+        .progress_chars("=> ");
+        if *self == TransferJobStatus::Failed {
+            style.with_key("retry", RetryTracker::new(retry))
+        } else {
+            style
+        }
     }
 }
 
@@ -93,23 +100,83 @@ impl TransferJobStatus {
 enum TransferRetry {
     NotNeeded,
     Never,
-    After(Duration),
+    At(Instant),
     Unspecified,
 }
 
-impl fmt::Display for TransferRetry {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl TransferRetry {
+    /// Retry after `duration` from now.
+    fn after(duration: Duration) -> Self {
+        if duration.is_zero() {
+            TransferRetry::Unspecified
+        } else {
+            TransferRetry::At(Instant::now() + duration)
+        }
+    }
+
+    /// Format the retry status relative to `now`.
+    fn write_at(&self, now: Instant, w: &mut dyn fmt::Write) -> fmt::Result {
         match self {
-            TransferRetry::After(duration) => {
-                write!(f, "retry in {:#} ", HumanDuration(*duration))?;
+            TransferRetry::At(deadline) => {
+                let remaining = deadline.saturating_duration_since(now);
+                if !remaining.is_zero() {
+                    let rounded = if remaining.subsec_nanos() > 0 {
+                        Duration::from_secs(remaining.as_secs().saturating_add(1))
+                    } else {
+                        remaining
+                    };
+                    write!(w, "retry in {:#} ", HumanDuration(rounded))?;
+                } else {
+                    w.write_str("will retry ")?;
+                }
             }
             TransferRetry::Unspecified => {
-                f.write_str("will retry ")?;
+                w.write_str("will retry ")?;
             }
-            _ => {}
+            TransferRetry::NotNeeded | TransferRetry::Never => {}
         }
 
         Ok(())
+    }
+}
+
+impl fmt::Display for TransferRetry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.write_at(Instant::now(), f)
+    }
+}
+
+/// Tracks and formats the remaining retry duration for a progress bar.
+#[derive(Clone)]
+struct RetryTracker {
+    retry: TransferRetry,
+    now: Instant,
+}
+
+impl RetryTracker {
+    fn new(retry: TransferRetry) -> Self {
+        Self {
+            retry,
+            now: Instant::now(),
+        }
+    }
+}
+
+impl ProgressTracker for RetryTracker {
+    fn clone_box(&self) -> Box<dyn ProgressTracker> {
+        Box::new(self.clone())
+    }
+
+    fn tick(&mut self, _state: &ProgressState, now: Instant) {
+        self.now = now;
+    }
+
+    fn reset(&mut self, _state: &ProgressState, now: Instant) {
+        self.now = now;
+    }
+
+    fn write(&self, _state: &ProgressState, w: &mut dyn fmt::Write) {
+        let _ = self.retry.write_at(self.now, w);
     }
 }
 
@@ -197,7 +264,7 @@ impl TransferJob {
             let now = UnixTime::now();
 
             if backoff > now {
-                TransferRetry::After(backoff.duration_since(now))
+                TransferRetry::after(backoff.duration_since(now))
             } else {
                 TransferRetry::Unspecified
             }
@@ -234,17 +301,18 @@ impl TransferJob {
         }
     }
 
-    /// Return the message (path and retry status) for this job.
+    /// Return the message (arena and path) for this job.
     fn message(&self) -> String {
-        format!("{}[{}]/{}", self.retry, self.arena, self.path)
+        format!("[{}]/{}", self.arena, self.path)
     }
 
     /// Format the object for {Output}
     fn format(&self, output: &Output) -> String {
         format!(
-            "{:>12}{} {}",
+            "{:>12}{} {}{}",
             self.status.style(output, self.prefix()),
             self.availability,
+            self.retry,
             self.message(),
         )
     }
@@ -261,15 +329,22 @@ impl TransferJob {
     /// Update the job's progress bar.
     fn update_bar(&self, bar: &mut ProgressBar) {
         if let Availability::Bytes { available, total } = &self.availability {
-            bar.set_style(self.status.bar_style(true));
+            bar.set_style(self.status.bar_style(true, self.retry));
             bar.set_length(*total);
             bar.set_position(*available);
         } else {
-            bar.set_style(self.status.bar_style(false));
+            bar.set_style(self.status.bar_style(false, self.retry));
             bar.unset_length();
         }
         bar.set_prefix(self.prefix());
         bar.set_message(self.message());
+        if self.status == TransferJobStatus::Failed
+            && matches!(self.retry, TransferRetry::At(deadline) if deadline > Instant::now())
+        {
+            bar.enable_steady_tick(Duration::from_millis(500));
+        } else {
+            bar.disable_steady_tick();
+        }
     }
 }
 
@@ -672,7 +747,7 @@ mod tests {
     #[test]
     fn format_and_bar_consistent_failed_retry_after() -> anyhow::Result<()> {
         let mut job = make_job(TransferJobStatus::Failed);
-        job.retry = TransferRetry::After(Duration::from_secs(300));
+        job.retry = TransferRetry::after(Duration::from_secs(300));
         let expected = "      Failed retry in 5m [myarena]/dir/foo";
 
         assert_eq!(render_list(&job)?, expected);
@@ -719,7 +794,7 @@ mod tests {
 
         let pending = make_job(TransferJobStatus::Pending);
         let mut failed = make_job(TransferJobStatus::Failed);
-        failed.retry = TransferRetry::After(Duration::from_secs(30));
+        failed.retry = TransferRetry::after(Duration::from_secs(30));
         failed.availability = Availability::Bytes {
             available: 1024 * 1024,
             total: 4 * 1024 * 1024,
@@ -760,7 +835,7 @@ mod tests {
         assert_eq!(term.contents(), "    Download [myarena]/dir/foo");
 
         job.status = TransferJobStatus::Failed;
-        job.retry = TransferRetry::After(Duration::from_secs(300));
+        job.retry = TransferRetry::after(Duration::from_secs(300));
         job.availability = Availability::Bytes {
             available: 1024 * 1024,
             total: 4 * 1024 * 1024,
@@ -791,6 +866,80 @@ mod tests {
         };
         assert_eq!(avail.to_string(), "");
 
+        Ok(())
+    }
+
+    #[test]
+    fn transfer_retry_write_at_countdown() -> anyhow::Result<()> {
+        let start = Instant::now();
+        let retry = TransferRetry::At(start + Duration::from_secs(30));
+
+        let format_at = |r: TransferRetry, at: Instant| -> anyhow::Result<String> {
+            let mut s = String::new();
+            r.write_at(at, &mut s)?;
+            Ok(s)
+        };
+
+        assert_eq!(format_at(retry, start)?, "retry in 30s ");
+        assert_eq!(
+            format_at(retry, start + Duration::from_secs(10))?,
+            "retry in 20s "
+        );
+        assert_eq!(
+            format_at(retry, start + Duration::from_millis(29_500))?,
+            "retry in 1s "
+        );
+        assert_eq!(
+            format_at(retry, start + Duration::from_secs(30))?,
+            "will retry "
+        );
+        assert_eq!(
+            format_at(retry, start + Duration::from_secs(60))?,
+            "will retry "
+        );
+        assert_eq!(format_at(TransferRetry::Unspecified, start)?, "will retry ");
+        assert_eq!(format_at(TransferRetry::NotNeeded, start)?, "");
+        assert_eq!(format_at(TransferRetry::Never, start)?, "");
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn bar_refreshes_retry_countdown() -> anyhow::Result<()> {
+        let term = InMemoryTerm::new(24, 80);
+        let multi =
+            MultiProgress::with_draw_target(ProgressDrawTarget::term_like(Box::new(term.clone())));
+
+        let mut job = make_job(TransferJobStatus::Failed);
+        job.retry = TransferRetry::after(Duration::from_millis(1500));
+        let bar = job.create_bar(&multi);
+
+        assert_eq!(term.contents(), "      Failed retry in 2s [myarena]/dir/foo");
+
+        let wait_for = |expected: &str| {
+            let term = term.clone();
+            let expected = expected.to_string();
+            async move {
+                tokio::time::timeout(Duration::from_secs(3), async {
+                    while term.contents() != expected {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                })
+                .await
+                .map_err(|_| {
+                    anyhow::anyhow!(
+                        "timed out waiting for {:?}, got {:?}",
+                        expected,
+                        term.contents()
+                    )
+                })
+            }
+        };
+
+        wait_for("      Failed retry in 1s [myarena]/dir/foo").await?;
+        wait_for("      Failed will retry [myarena]/dir/foo").await?;
+
+        bar.abandon();
         Ok(())
     }
 }
