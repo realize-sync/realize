@@ -6,7 +6,7 @@ use realize_core::{rpc::control::client, utils::logging};
 use std::path::PathBuf;
 use tokio::task::LocalSet;
 
-use crate::output::Output;
+use crate::{output::Output, transfer_cmd::TransferJobStatus};
 
 mod arena_cmd;
 mod attr_cmd;
@@ -70,7 +70,14 @@ enum TransferCommands {
     /// transfer is not running.
     IsRunning,
     /// List transfer jobs
-    List,
+    List {
+        /// Only output jobs with the specified status, or
+        /// comma-separated statuses.
+        ///
+        /// If unspecified, output all jobs.
+        #[arg(long, value_enum, value_delimiter = ',')]
+        filter: Vec<TransferJobStatus>,
+    },
     /// Reset a transfer job so it is aborted and rescheduled
     Reset {
         /// Transfer job path in the format "[{arena}]/{path}"
@@ -239,8 +246,13 @@ async fn execute(cli: Cli, output: &Output) -> anyhow::Result<i32> {
                     TransferCommands::IsRunning => {
                         transfer_cmd::execute_transfer_is_running(&control, output).await
                     }
-                    TransferCommands::List => {
-                        transfer_cmd::execute_transfer_list(&control, output).await
+                    TransferCommands::List { filter } => {
+                        transfer_cmd::execute_transfer_list(
+                            &control,
+                            &filter.into_iter().collect(),
+                            output,
+                        )
+                        .await
                     }
                     TransferCommands::Reset { path } => {
                         transfer_cmd::execute_transfer_reset(&control, &path, output).await
