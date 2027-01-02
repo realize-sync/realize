@@ -8,12 +8,15 @@ use realize_storage::config::CacheConfig;
 use realize_types;
 use realize_types::{Arena, Peer};
 use std::env;
+#[cfg(target_os = "linux")]
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
+#[cfg(target_os = "linux")]
 use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
+#[cfg(target_os = "linux")]
 use std::time::Instant;
 use tokio::io::AsyncBufReadExt as _;
 use tokio::io::AsyncWriteExt as _;
@@ -28,6 +31,7 @@ fn command_path() -> &'static str {
 
 struct Fixture {
     pub config: Config,
+    #[allow(dead_code)]
     pub resources: PathBuf,
     pub myarena: PathBuf,
     pub tempdir: TempDir,
@@ -158,6 +162,7 @@ impl Fixture {
         })
     }
 
+    #[allow(dead_code)]
     fn collect_stdout(
         &self,
         name: &'static str,
@@ -302,6 +307,7 @@ async fn daemon_interrupted() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn daemon_updates_cache() -> anyhow::Result<()> {
     use std::time::Duration;
@@ -421,6 +427,7 @@ async fn daemon_creates_arena() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn daemon_exports_fuse() -> anyhow::Result<()> {
     let fixture = Fixture::setup().await?;

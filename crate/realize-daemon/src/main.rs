@@ -29,6 +29,7 @@ struct Cli {
     address: String,
 
     /// Path to mount the FUSE filesystem on.
+    #[cfg(target_os = "linux")]
     #[arg(long)]
     fuse: Option<PathBuf>,
 
@@ -62,6 +63,7 @@ struct Cli {
     socket_umask: u16,
 
     /// Umask for the FUSE filesystem
+    #[cfg(target_os = "linux")]
     #[arg(long, default_value = "0227", value_parser=parse_umask)]
     fuse_umask: u16,
 }
@@ -93,6 +95,7 @@ async fn execute(cli: Cli) -> anyhow::Result<()> {
         .with_context(|| format!("Failed to parse --address {}", cli.address))?;
     log::debug!("Starting server on {}/{:?}...", hostport, hostport.addr());
 
+    #[cfg(target_os = "linux")]
     let fuse = if let Some(path) = &cli.fuse {
         Some(setup.export_fuse(path, cli.fuse_umask).await?)
     } else {
@@ -123,11 +126,14 @@ async fn execute(cli: Cli) -> anyhow::Result<()> {
 
             log::info!("Interrupted. Shutting down..");
             signals.handle().close(); // A 2nd signal kills the process
+            #[cfg(target_os = "linux")]
             let _ = tokio::join!(server.shutdown(), async move {
                 if let Some(handle) = fuse {
                     let _ = handle.join().await;
                 }
             });
+            #[cfg(target_os = "macos")]
+            let _ = server.shutdown().await;
 
             Ok::<(), anyhow::Error>(())
         })

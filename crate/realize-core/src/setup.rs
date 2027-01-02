@@ -1,6 +1,8 @@
 use super::config::Config;
 use crate::consensus::transfer::Transfer;
+#[cfg(target_os = "linux")]
 use crate::fs::downloader::Downloader;
+#[cfg(target_os = "linux")]
 use crate::fs::fuse::{self, FuseHandle};
 use crate::rpc::Household;
 use crate::rpc::control::server::ControlServer;
@@ -69,6 +71,7 @@ impl SetupHelper {
     /// Mount a FUSE filesystem at the given mountpoint.
     ///
     /// The returned object must be kept to keep the filesytem mounted. Call join() on it to
+    #[cfg(target_os = "linux")]
     pub async fn export_fuse(
         &self,
         mountpoint: &std::path::Path,
